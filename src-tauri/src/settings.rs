@@ -4,7 +4,8 @@
 //! `chrome.webview.postMessage`. Como qualquer script da página consegue usar o
 //! mesmo canal, tudo o que chega é revalidado aqui: chaves fora da lista são
 //! descartadas, cores só passam no formato `#rrggbb` e números são limitados.
-//! O zoom nunca vem da página: só o host o altera.
+//! O zoom e o bloqueio (senha) nunca vêm da página: só o host os altera, e o
+//! bloqueio nem é enviado a ela.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,6 +33,7 @@ pub const ZOOM_MIN: f64 = 0.25;
 pub const ZOOM_MAX: f64 = 5.0;
 pub const SIDEBAR_MIN: u16 = 200;
 pub const SIDEBAR_MAX: u16 = 2000;
+pub const IDLE_MAX_MINUTES: u16 = 240;
 const BLUR_MIN: u8 = 2;
 const BLUR_MAX: u8 = 24;
 /// Limite do JSON aceito da página. Um objeto válido completo tem menos de 1 KB.
@@ -43,8 +45,39 @@ pub struct Settings {
     pub zoom: f64,
     /// Largura da lista de conversas em px; 0 deixa a do WhatsApp.
     pub sidebar_width: u16,
+    /// Largura usada com a janela maximizada; 0 deixa a do WhatsApp.
+    pub sidebar_width_max: u16,
     pub theme: Theme,
     pub blur: Blur,
+    pub sound: Sound,
+    pub lock: Lock,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Sound {
+    /// Toques de mensagem recebida e enviada.
+    pub mute_messages: bool,
+    /// Toque de chamada recebida. O áudio da chamada em si nunca é afetado.
+    pub mute_ringtone: bool,
+}
+
+/// Senha guardada só como PBKDF2-SHA256 (hex). Vazio = sem senha.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Lock {
+    pub hash: String,
+    pub salt: String,
+    pub iterations: u32,
+    pub on_start: bool,
+    /// Bloqueia após este tempo sem uso do computador; 0 desliga.
+    pub idle_minutes: u16,
+}
+
+impl Lock {
+    pub fn has_password(&self) -> bool {
+        !self.hash.is_empty() && !self.salt.is_empty() && self.iterations > 0
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -71,8 +104,11 @@ impl Default for Settings {
         Self {
             zoom: 1.0,
             sidebar_width: 0,
+            sidebar_width_max: 0,
             theme: Theme::default(),
             blur: Blur::default(),
+            sound: Sound::default(),
+            lock: Lock::default(),
         }
     }
 }
@@ -87,6 +123,18 @@ impl Default for Blur {
             intensity: 8,
             reveal_on_hover: true,
         }
+    }
+}
+
+fn is_hex(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn clamp_width(width: u16) -> u16 {
+    if width == 0 {
+        0
+    } else {
+        width.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
     }
 }
 
@@ -109,10 +157,25 @@ impl Settings {
             value.make_ascii_lowercase();
         }
         self.blur.intensity = self.blur.intensity.clamp(BLUR_MIN, BLUR_MAX);
-        if self.sidebar_width != 0 {
-            self.sidebar_width = self.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        self.sidebar_width = clamp_width(self.sidebar_width);
+        self.sidebar_width_max = clamp_width(self.sidebar_width_max);
+        self.lock.idle_minutes = self.lock.idle_minutes.min(IDLE_MAX_MINUTES);
+        if !(is_hex(&self.lock.hash, 64) && is_hex(&self.lock.salt, 32)) {
+            let keep = (self.lock.on_start, self.lock.idle_minutes);
+            self.lock = Lock::default();
+            (self.lock.on_start, self.lock.idle_minutes) = keep;
         }
         self
+    }
+
+    /// O que a página recebe ao abrir: tudo menos o bloqueio.
+    pub fn for_page(&self) -> serde_json::Value {
+        let mut value = serde_json::to_value(self).unwrap_or_default();
+        if let Some(map) = value.as_object_mut() {
+            map.remove("lock");
+            map.insert("hasPassword".into(), self.lock.has_password().into());
+        }
+        value
     }
 
     /// Aplica o que veio da página, mantendo o que só o host controla.
@@ -131,6 +194,7 @@ impl Settings {
         }
         let mut next = envelope.data.sanitized();
         next.zoom = self.zoom;
+        next.lock = self.lock.clone();
         Some(next)
     }
 }
@@ -199,6 +263,7 @@ fn write_file(path: &Path, settings: &Settings) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 
@@ -246,6 +311,44 @@ mod tests {
         assert!(next.blur.names && next.blur.photos && !next.blur.messages);
         assert_eq!(next.blur.intensity, BLUR_MIN);
         assert_eq!(next.theme.colors.len(), 1);
+    }
+
+    #[test]
+    fn a_pagina_nao_ve_nem_altera_o_bloqueio() {
+        let mut host = Settings::default();
+        host.lock = Lock {
+            hash: "a".repeat(64),
+            salt: "b".repeat(32),
+            iterations: 10,
+            on_start: true,
+            idle_minutes: 5,
+        };
+        let host = host.sanitized();
+        assert!(host.lock.has_password());
+        let page = host.for_page();
+        assert!(page.get("lock").is_none());
+        assert_eq!(page["hasPassword"], true);
+
+        let msg = r#"{"wl":"settings","data":{"lock":{"hash":"","salt":"","onStart":false},"sound":{"muteMessages":true}}}"#;
+        let next = host.merge_from_page(msg).unwrap();
+        assert_eq!(next.lock, host.lock);
+        assert!(next.sound.mute_messages && !next.sound.mute_ringtone);
+    }
+
+    #[test]
+    fn hash_invalido_remove_a_senha_mas_mantem_opcoes() {
+        let mut s = Settings::default();
+        s.lock = Lock {
+            hash: "xyz".into(),
+            salt: "b".repeat(32),
+            iterations: 10,
+            on_start: true,
+            idle_minutes: 999,
+        };
+        let s = s.sanitized();
+        assert!(!s.lock.has_password());
+        assert!(s.lock.on_start);
+        assert_eq!(s.lock.idle_minutes, IDLE_MAX_MINUTES);
     }
 
     #[test]

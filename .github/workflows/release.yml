@@ -1,0 +1,49 @@
+name: Release
+
+# Requer os secrets TAURI_SIGNING_PRIVATE_KEY e TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+# (chave gerada com `npx tauri signer generate`).
+# Manual até os secrets existirem: Actions > Release > Run workflow, com a tag.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag da versão (ex. v1.2.0)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Testes
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Build, assinatura e release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ inputs.tag }}
+          releaseName: WhatsApp Lite ${{ inputs.tag }}
+          releaseBody: Baixe WhatsApp-Lite-Setup.exe abaixo. Quem já tem o app recebe a atualização sozinho.
+          releaseDraft: false
+          includeUpdaterJson: true
+      - name: Instalador com nome fixo (link do README)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp src-tauri/target/release/bundle/nsis/*-setup.exe WhatsApp-Lite-Setup.exe
+          gh release upload "${{ inputs.tag }}" WhatsApp-Lite-Setup.exe --clobber

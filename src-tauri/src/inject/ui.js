@@ -10,6 +10,23 @@
   "use strict";
   if (location.origin !== "https://web.whatsapp.com" || window.top !== window) return;
 
+  // --------------------------------------------------------------- sons
+  // O WhatsApp toca os toques com new Audio(URL estática): mensagem recebida,
+  // enviada, fim de chamada e o toque de chamada (este com loop). O áudio da
+  // chamada é WebRTC (srcObject) e as mensagens de voz são blob:, então nada
+  // disso passa pelo filtro abaixo. Roda antes dos scripts do WhatsApp.
+  const sound = { muteMessages: false, muteRingtone: false };
+  const nativePlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function () {
+    try {
+      const src = this.currentSrc || this.src || "";
+      if (!this.srcObject && src.startsWith("https://")) {
+        if (this.loop ? sound.muteRingtone : sound.muteMessages) return Promise.resolve();
+      }
+    } catch (_) {}
+    return nativePlay.apply(this, arguments);
+  };
+
   // ---------------------------------------------------------------- estado
   const HEX = /^#[0-9a-f]{6}$/i;
   const SLOTS = [
@@ -44,6 +61,8 @@
     }
     return {
       sidebarWidth: Math.round(Number(s.sidebarWidth)) || 0,
+      sidebarWidthMax: Math.round(Number(s.sidebarWidthMax)) || 0,
+      sound: { muteMessages: bool(s.sound && s.sound.muteMessages, false), muteRingtone: bool(s.sound && s.sound.muteRingtone, false) },
       theme: { enabled: bool(theme.enabled, false), colors },
       blur: {
         enabled: bool(blur.enabled, true),
@@ -56,6 +75,12 @@
     };
   })();
 
+  Object.assign(sound, state.sound);
+  state.sound = sound;
+  const appVersion = typeof initial?.appVersion === "string" ? initial.appVersion : "";
+  // Modo apresentação: só nesta sessão, nunca salvo.
+  let presenting = false;
+
   const webview = window.chrome && window.chrome.webview;
   const post = webview && webview.postMessage.bind(webview);
   let saveTimer = 0;
@@ -67,6 +92,11 @@
         if (post) post(JSON.stringify({ wl: "settings", data: state }));
       } catch (_) {}
     }, 250);
+  }
+  function send(wl) {
+    try {
+      if (post) post(JSON.stringify({ wl }));
+    } catch (_) {}
   }
 
   // ------------------------------------------------------------------- CSS
@@ -100,6 +130,10 @@
       color: var(--WDS-content-deemphasized, rgba(255,255,255,.6)); transition: background-color .12s ease, color .12s ease; }
     .wl-rail-btn:hover { background: var(--WDS-surface-highlight, rgba(255,255,255,.1)); color: var(--WDS-content-default, #fafafa); }
     .wl-rail-btn[aria-pressed="true"] { background: var(--WDS-surface-highlight, rgba(255,255,255,.1)); color: var(--WDS-content-default, #fafafa); }
+    .wl-rail-btn.wl-presenting { color: var(--WDS-accent, #21c063); box-shadow: inset 0 0 0 2px var(--WDS-accent, #21c063); }
+    .wl-toast { position: fixed; z-index: 2147483001; left: 50%; bottom: 24px; transform: translateX(-50%); display: flex; align-items: center; gap: 12px;
+      padding: 10px 14px; border-radius: 12px; background: var(--WDS-surface-elevated-default, #1d1f1f); color: var(--WDS-content-default, #fafafa);
+      box-shadow: 0 10px 30px rgba(0,0,0,.45); font: 14px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; animation: wl-fade .15s ease; }
     .wl-rail-btn:focus-visible { outline: 2px solid var(--WDS-accent, #21c063); outline-offset: 1px; }
     .wl-rail-btn svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
@@ -172,14 +206,15 @@
     const root = document.documentElement;
     if (!root) return;
     const b = state.blur;
-    const kinds = b.enabled ? ["names", "messages", "photos"].filter((k) => b[k]) : [];
+    const kinds = presenting ? ["names", "messages", "photos"] : b.enabled ? ["names", "messages", "photos"].filter((k) => b[k]) : [];
     if (kinds.length) root.setAttribute("data-wl-blur", kinds.join(" "));
     else root.removeAttribute("data-wl-blur");
-    root.toggleAttribute("data-wl-hover", b.revealOnHover);
-    root.style.setProperty("--wl-blur", b.intensity + "px");
-    if (state.sidebarWidth > 0) {
+    root.toggleAttribute("data-wl-hover", b.revealOnHover && !presenting);
+    root.style.setProperty("--wl-blur", Math.max(b.intensity, presenting ? 10 : 0) + "px");
+    const width = state[widthKey()];
+    if (width > 0) {
       root.setAttribute("data-wl-sidewidth", "");
-      root.style.setProperty("--wl-side-w", state.sidebarWidth + "px");
+      root.style.setProperty("--wl-side-w", width + "px");
     } else {
       root.removeAttribute("data-wl-sidewidth");
       root.style.removeProperty("--wl-side-w");
@@ -189,8 +224,16 @@
     syncRail();
   }
 
+  // Maximizada, a janela guarda uma largura própria para a lista.
+  function isMaximized() {
+    return window.outerWidth >= screen.availWidth && window.outerHeight >= screen.availHeight;
+  }
+  function widthKey() {
+    return isMaximized() ? "sidebarWidthMax" : "sidebarWidth";
+  }
+
   function setSidebarWidth(width) {
-    state.sidebarWidth = width;
+    state[widthKey()] = width;
     applyState();
     placeResizer();
   }
@@ -263,7 +306,8 @@
     const blurBtn = document.querySelector('[data-wl-rail="blur"] button');
     if (blurBtn) {
       const on = state.blur.enabled && (state.blur.names || state.blur.messages || state.blur.photos);
-      blurBtn.setAttribute("aria-pressed", String(on));
+      blurBtn.setAttribute("aria-pressed", String(on || presenting));
+      blurBtn.classList.toggle("wl-presenting", presenting);
     }
   }
 
@@ -427,6 +471,10 @@
       ),
       h("div", { class: "wl-section" }, "Cores"),
       rows,
+      h("div", { class: "wl-row" },
+        h("span", { class: "wl-label" }, "Compartilhar tema", h("small", {}, "Salva as cores num arquivo .json ou carrega um.")),
+        h("button", { type: "button", class: "wl-btn", onclick: exportTheme }, "Exportar"),
+        h("button", { type: "button", class: "wl-btn", onclick: () => importTheme(() => { enabled.checked = t.enabled; refresh(); renderRows(); }) }, "Importar")),
     );
     const refresh = () => editor.classList.toggle("wl-dim", !t.enabled);
     renderRows();
@@ -439,6 +487,20 @@
       h("div", { class: "wl-row" },
         h("span", { class: "wl-label" }, "Largura da lista de conversas", h("small", {}, "Arraste a borda direita da lista. Duplo clique na borda volta ao padrão.")),
         h("button", { type: "button", class: "wl-btn", onclick: () => { setSidebarWidth(0); save(); } }, "Padrão")),
+      h("div", { class: "wl-section" }, "Sons"),
+      switchRow("Silenciar sons de mensagens", "Recebidas e enviadas. Áudios e chamadas continuam normais.", sound.muteMessages, (v) => { sound.muteMessages = v; save(); }),
+      switchRow("Silenciar toque de chamada", "A chamada ainda aparece e o áudio dela não muda.", sound.muteRingtone, (v) => { sound.muteRingtone = v; save(); }),
+      h("div", { class: "wl-section" }, "Segurança"),
+      h("div", { class: "wl-row" },
+        h("span", { class: "wl-label" }, "Senha e bloqueio", h("small", {}, "Bloquear ao abrir ou após um tempo parado. Bloquear agora: ", h("span", { class: "wl-kbd" }, "Ctrl+Shift+L"))),
+        h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); send("lockSettings"); } }, "Configurar")),
+      h("div", { class: "wl-row" },
+        h("span", { class: "wl-label" }, "Modo apresentação", h("small", {}, "Desfoca tudo de uma vez para compartilhar a tela: ", h("span", { class: "wl-kbd" }, "Ctrl+Shift+P"))),
+        h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); togglePresenting(); } }, presenting ? "Desligar" : "Ligar")),
+      h("div", { class: "wl-section" }, "Atualizações"),
+      h("div", { class: "wl-row" },
+        h("span", { class: "wl-label" }, "WhatsApp Lite " + appVersion, h("small", {}, "Verifica sozinho ao abrir.")),
+        h("button", { type: "button", class: "wl-btn", onclick: () => { send("checkUpdate"); toast("Verificando atualizações…"); } }, "Verificar agora")),
       h("p", { class: "wl-hint" }, "Tamanho do texto: ", h("span", { class: "wl-kbd" }, "Ctrl +"), " / ", h("span", { class: "wl-kbd" }, "Ctrl −"), " / ", h("span", { class: "wl-kbd" }, "Ctrl 0"),
         ". O zoom, o tamanho e a posição da janela e tudo o que está aqui são salvos e voltam ao abrir o app."),
     ]);
@@ -451,13 +513,84 @@
       e.preventDefault(); e.stopPropagation();
       state.blur.enabled = !state.blur.enabled;
       applyState(); save();
+    } else if (e.code === "KeyP") {
+      e.preventDefault(); e.stopPropagation();
+      togglePresenting();
+    } else if (e.code === "KeyL") {
+      e.preventDefault(); e.stopPropagation();
+      send("lock");
     }
   }, true);
 
   window.addEventListener("resize", () => {
-    if (state.sidebarWidth > maxWidth()) setSidebarWidth(maxWidth());
+    applyState();
+    if (state[widthKey()] > maxWidth()) setSidebarWidth(maxWidth());
     else placeResizer();
   });
+
+  // ---------------------------------------- recursos chamados acima
+  function togglePresenting() {
+    presenting = !presenting;
+    applyState();
+    toast(presenting ? "Modo apresentação ligado: tudo desfocado (Ctrl+Shift+P desliga)" : "Modo apresentação desligado");
+  }
+
+  let toastEl = null;
+  let toastTimer = 0;
+  function toast(text, action, ms = 3500) {
+    if (toastEl) toastEl.remove();
+    clearTimeout(toastTimer);
+    toastEl = h("div", { class: "wl-toast", role: "status" }, text, action || null);
+    document.body.appendChild(toastEl);
+    if (ms) toastTimer = setTimeout(() => { if (toastEl) toastEl.remove(); toastEl = null; }, ms);
+  }
+
+  function exportTheme() {
+    const data = JSON.stringify({ whatsappLiteTheme: 1, colors: state.theme.colors }, null, 2);
+    const a = h("a", { href: URL.createObjectURL(new Blob([data], { type: "application/json" })), download: "whatsapp-lite-tema.json" });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    try { navigator.clipboard.writeText(data); } catch (_) {}
+    toast("Tema exportado (arquivo baixado e copiado).");
+  }
+
+  function importTheme(done) {
+    const input = h("input", { type: "file", accept: ".json,application/json" });
+    input.addEventListener("change", async () => {
+      const file = input.files && input.files[0];
+      if (!file || file.size > 8192) return toast("Arquivo inválido.");
+      try {
+        const parsed = JSON.parse(await file.text());
+        const colors = {};
+        for (const slot of SLOTS) {
+          const c = parsed && parsed.colors && parsed.colors[slot.id];
+          if (typeof c === "string" && HEX.test(c)) colors[slot.id] = c.toLowerCase();
+        }
+        if (!Object.keys(colors).length) return toast("Nenhuma cor válida no arquivo.");
+        state.theme.colors = colors;
+        state.theme.enabled = true;
+        applyState(); save(); done();
+        toast("Tema importado.");
+      } catch (_) {
+        toast("Não foi possível ler o arquivo.");
+      }
+    });
+    input.click();
+  }
+
+  // Mensagens do host (atualizações).
+  if (webview) {
+    webview.addEventListener("message", (e) => {
+      const d = e.data;
+      if (!d || d.wl !== "update") return;
+      if (d.state === "available") {
+        const btn = h("button", { type: "button", class: "wl-btn", onclick: () => { send("installUpdate"); toast("Baixando a atualização…", null, 0); } }, "Instalar agora");
+        toast("Atualização " + String(d.version || "") + " disponível.", btn, 0);
+      } else if (d.state === "none") toast("Você já está na versão mais recente.");
+      else if (d.state === "installing") toast("Instalando a atualização " + String(d.version || "") + "… o app vai reiniciar.", null, 0);
+      else if (d.state === "error") toast("Não foi possível verificar ou instalar a atualização.");
+    });
+  }
 
   // Um observador só, agrupado por quadro: repõe os botões e a marca do painel
   // quando o WhatsApp redesenha essas partes.

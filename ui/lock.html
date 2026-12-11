@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>WhatsApp Lite</title>
+<style>
+  :root { color-scheme: dark; --bg: #161717; --card: #1d1f1f; --field: #242626; --text: #fafafa; --muted: rgba(255,255,255,.6); --accent: #21c063; --error: #fb5061; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; user-select: none; }
+  main { height: 100%; display: flex; flex-direction: column; justify-content: center; padding: 28px 32px; gap: 14px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  p { margin: 0; color: var(--muted); }
+  .icon { width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center; background: var(--field); margin-bottom: 4px; }
+  .icon svg { width: 24px; height: 24px; stroke: var(--text); fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  input[type=password], select { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid transparent; background: var(--field); color: var(--text); font: inherit; user-select: text; }
+  input[type=password]:focus, select:focus { outline: none; border-color: var(--accent); }
+  button { font: inherit; border: 0; border-radius: 999px; padding: 10px 16px; cursor: pointer; background: var(--accent); color: #0a0a0a; font-weight: 600; }
+  button.secondary { background: var(--field); color: var(--text); font-weight: 400; }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+  .row { display: flex; gap: 10px; align-items: center; }
+  .row > * { flex: 1; }
+  .check { display: flex; gap: 10px; align-items: center; color: var(--text); font-size: 14px; margin: 0; }
+  .check input { width: 18px; height: 18px; accent-color: var(--accent); }
+  .msg { min-height: 20px; font-size: 13px; }
+  .msg.error { color: var(--error); } .msg.ok { color: var(--accent); }
+  section { display: flex; flex-direction: column; gap: 10px; }
+  hr { border: 0; border-top: 1px solid rgba(255,255,255,.08); margin: 4px 0; width: 100%; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div id="lock-view" hidden>
+    <section>
+      <div class="icon"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></div>
+      <h1>WhatsApp Lite está bloqueado</h1>
+      <p>Digite sua senha para continuar.</p>
+      <form id="unlock-form">
+        <input id="unlock-pass" type="password" autocomplete="current-password" aria-label="Senha" autofocus>
+      </form>
+      <button id="unlock-btn" form="unlock-form" type="submit">Desbloquear</button>
+      <div id="unlock-msg" class="msg error" role="alert"></div>
+    </section>
+  </div>
+
+  <div id="setup-view" hidden>
+    <section>
+      <h1>Senha e bloqueio</h1>
+      <p id="setup-status"></p>
+      <form id="pass-form">
+        <section>
+          <div id="current-wrap"><label for="current">Senha atual</label><input id="current" type="password" autocomplete="current-password"></div>
+          <div><label for="new1" id="new1-label">Nova senha (mínimo 4 caracteres)</label><input id="new1" type="password" autocomplete="new-password"></div>
+          <div><label for="new2">Repita a nova senha</label><input id="new2" type="password" autocomplete="new-password"></div>
+          <div class="row"><button id="save-pass" type="submit">Salvar senha</button><button id="remove-pass" type="button" class="secondary">Remover senha</button></div>
+        </section>
+      </form>
+      <div id="pass-msg" class="msg" role="status"></div>
+      <hr>
+      <section id="options">
+        <label class="check"><input id="on-start" type="checkbox"> Bloquear ao abrir o app</label>
+        <div><label for="idle">Bloquear após ficar sem usar o computador</label>
+          <select id="idle">
+            <option value="0">Nunca</option><option value="1">1 minuto</option><option value="5">5 minutos</option>
+            <option value="10">10 minutos</option><option value="15">15 minutos</option><option value="30">30 minutos</option><option value="60">1 hora</option>
+          </select></div>
+        <p style="font-size:12px">Não bloqueia sozinho durante uma chamada. Bloqueie na hora com <b>Ctrl+Shift+L</b> ou pela bandeja.</p>
+      </section>
+      <button id="close-setup" class="secondary" type="button">Fechar</button>
+    </section>
+  </div>
+</main>
+<script>
+"use strict";
+const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args || {});
+const $ = (id) => document.getElementById(id);
+let info = null;
+let retryTimer = 0;
+
+async function refresh() {
+  info = await invoke("lock_info");
+  $("setup-status").textContent = info.hasPassword ? "A senha está definida." : "Defina uma senha para poder bloquear o app.";
+  $("current-wrap").hidden = !info.hasPassword;
+  $("remove-pass").hidden = !info.hasPassword;
+  $("options").querySelectorAll("input,select").forEach((el) => (el.disabled = !info.hasPassword));
+  $("on-start").checked = info.onStart;
+  const idle = $("idle");
+  if (![...idle.options].some((o) => Number(o.value) === info.idleMinutes)) idle.add(new Option(info.idleMinutes + " minutos", info.idleMinutes));
+  idle.value = String(info.idleMinutes);
+  if (info.retryInSecs > 0) startRetry(info.retryInSecs);
+}
+
+function startRetry(secs) {
+  clearInterval(retryTimer);
+  const btn = $("unlock-btn");
+  btn.disabled = true;
+  let left = secs;
+  const tick = () => {
+    if (left <= 0) { clearInterval(retryTimer); btn.disabled = false; btn.textContent = "Desbloquear"; return; }
+    btn.textContent = "Aguarde " + left-- + " s";
+  };
+  tick();
+  retryTimer = setInterval(tick, 1000);
+}
+
+window.wlSetMode = (mode) => {
+  $("lock-view").hidden = mode !== "lock";
+  $("setup-view").hidden = mode !== "setup";
+  for (const id of ["unlock-pass", "current", "new1", "new2"]) $(id).value = "";
+  $("unlock-msg").textContent = ""; $("pass-msg").textContent = "";
+  refresh().then(() => (mode === "lock" ? $("unlock-pass") : (info.hasPassword ? $("current") : $("new1"))).focus());
+};
+
+$("unlock-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = $("unlock-btn");
+  if (btn.disabled) return;
+  btn.disabled = true; btn.textContent = "Verificando…";
+  try {
+    await invoke("unlock", { password: $("unlock-pass").value });
+  } catch (err) {
+    $("unlock-msg").textContent = String(err);
+    $("unlock-pass").select();
+    btn.disabled = false; btn.textContent = "Desbloquear";
+    const m = String(err).match(/(\d+) s/);
+    if (m) startRetry(Number(m[1]));
+  }
+});
+
+$("pass-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const msg = $("pass-msg");
+  if ($("new1").value !== $("new2").value) { msg.className = "msg error"; msg.textContent = "As senhas não são iguais."; return; }
+  if (!$("new1").value) { msg.className = "msg error"; msg.textContent = "Digite a nova senha."; return; }
+  await savePassword($("new1").value, "Senha salva.");
+});
+$("remove-pass").addEventListener("click", () => savePassword("", "Senha removida. O bloqueio está desligado."));
+
+async function savePassword(newPassword, okText) {
+  const msg = $("pass-msg");
+  const btns = [$("save-pass"), $("remove-pass")];
+  btns.forEach((b) => (b.disabled = true));
+  msg.className = "msg"; msg.textContent = "Salvando…";
+  try {
+    await invoke("set_password", { current: $("current").value, newPassword });
+    msg.className = "msg ok"; msg.textContent = okText;
+    for (const id of ["current", "new1", "new2"]) $(id).value = "";
+    await refresh();
+  } catch (err) {
+    msg.className = "msg error"; msg.textContent = String(err);
+  } finally {
+    btns.forEach((b) => (b.disabled = false));
+  }
+}
+
+const saveOptions = () => invoke("set_lock_options", { onStart: $("on-start").checked, idleMinutes: Number($("idle").value) });
+$("on-start").addEventListener("change", saveOptions);
+$("idle").addEventListener("change", saveOptions);
+$("close-setup").addEventListener("click", () => invoke("close_lock_settings"));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("setup-view").hidden) invoke("close_lock_settings"); });
+document.addEventListener("contextmenu", (e) => e.preventDefault());
+
+window.wlSetMode(window.wlInitialMode === "setup" ? "setup" : "lock");
+</script>
+</body>
+</html>

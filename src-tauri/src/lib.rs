@@ -1,14 +1,18 @@
 //! Wrapper do WhatsApp Web: janela, bandeja, notificações e CSS.
 //!
 //! A página é remota e nenhuma capability é declarada em `tauri.conf.json`, então
-//! ela não tem permissão para chamar nenhum comando IPC do Tauri.
+//! ela não tem permissão para chamar nenhum comando IPC do Tauri. Os comandos
+//! de `lock` só servem à janela local de bloqueio e conferem o rótulo dela.
 
 mod badge;
 mod bridge;
+mod lock;
+mod memory;
 mod origin;
 mod permissions;
 mod settings;
 mod unread;
+mod update;
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -25,7 +29,7 @@ use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 use origin::Destination;
 
 const APP_NAME: &str = "WhatsApp Lite";
-const MAIN_WINDOW: &str = "main";
+pub(crate) const MAIN_WINDOW: &str = "main";
 const TRAY_ID: &str = "tray";
 const UPSELL_SCRIPT: &str = include_str!("inject/upsell.js");
 /// Expressão `(function (initial) {...})`, chamada com as preferências salvas.
@@ -57,7 +61,17 @@ pub fn run() {
             MacosLauncher::LaunchAgent,
             None,
         ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(UnreadCount::default())
+        .manage(lock::LockState::default())
+        .manage(update::Pending::default())
+        .invoke_handler(tauri::generate_handler![
+            lock::lock_info,
+            lock::unlock,
+            lock::set_password,
+            lock::set_lock_options,
+            lock::close_lock_settings,
+        ])
         .setup(|app| {
             let path = app
                 .path()
@@ -65,11 +79,28 @@ pub fn run() {
                 .ok()
                 .map(|dir| dir.join("settings.json"));
             app.manage(settings::Store::load(path));
+            let lock_settings = app.state::<settings::Store>().get().lock;
+            let start_locked = lock_settings.on_start && lock_settings.has_password();
             create_tray(app.handle())?;
-            create_main_window(app.handle())?;
+            create_main_window(app.handle(), !start_locked)?;
+            if start_locked {
+                lock::lock_now(app.handle());
+            }
+            lock::start_idle_watch(app.handle().clone());
+            update::check_later(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
+            // Fechar a tela de bloqueio não desbloqueia: o app só some na bandeja.
+            if window.label() == lock::LOCK_WINDOW {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    if window.app_handle().state::<lock::LockState>().is_locked() {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+                return;
+            }
             if window.label() != MAIN_WINDOW {
                 return;
             }
@@ -78,6 +109,9 @@ pub fn run() {
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     let _ = window.hide();
+                    if let Some(main) = window.app_handle().get_webview_window(MAIN_WINDOW) {
+                        memory::set_background(&main, true);
+                    }
                     if let Err(error) = window.app_handle().save_window_state(saved_state()) {
                         eprintln!("falha ao salvar o estado da janela: {error}");
                     }
@@ -91,7 +125,7 @@ pub fn run() {
         .expect("falha ao iniciar o WhatsApp Lite");
 }
 
-fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
+fn create_main_window(app: &AppHandle, visible: bool) -> tauri::Result<()> {
     let url: Url = origin::WHATSAPP_URL.parse().expect("URL fixa válida");
     let popup_app = app.clone();
 
@@ -100,6 +134,7 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
         .inner_size(1100.0, 760.0)
         .min_inner_size(500.0, 420.0)
         .center()
+        .visible(visible)
         .initialization_script(UPSELL_SCRIPT)
         .initialization_script(ui_script(app))
         // Sem isto o Tauri intercepta arrastar-e-soltar e anexar arquivos falha.
@@ -121,8 +156,13 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
 /// O estado inicial vai embutido no script, então a interface já nasce com as
 /// preferências certas, sem esperar resposta do host nem expor variável global.
 fn ui_script(app: &AppHandle) -> String {
-    let initial = serde_json::to_string(&app.state::<settings::Store>().get())
-        .unwrap_or_else(|_| "{}".into());
+    let mut initial = app.state::<settings::Store>().get().for_page();
+    if let Some(map) = initial.as_object_mut() {
+        map.insert(
+            "appVersion".into(),
+            app.package_info().version.to_string().into(),
+        );
+    }
     format!("{UI_SCRIPT}({initial});")
 }
 
@@ -192,7 +232,13 @@ fn create_popup(app: &AppHandle, features: NewWindowFeatures) -> tauri::Result<W
 }
 
 fn show_main(app: &AppHandle) {
+    if app.state::<lock::LockState>().is_locked() {
+        let app = app.clone();
+        std::thread::spawn(move || lock::show_lock_window(&app));
+        return;
+    }
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        memory::set_background(&window, false);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -262,9 +308,32 @@ fn create_tray(app: &AppHandle) -> tauri::Result<()> {
         app.autolaunch().is_enabled().unwrap_or(false),
         None::<&str>,
     )?;
+    let lock_now = MenuItem::with_id(app, "lock", "Bloquear agora", true, None::<&str>)?;
+    let lock_settings = MenuItem::with_id(
+        app,
+        "lock-settings",
+        "Senha e bloqueio…",
+        true,
+        None::<&str>,
+    )?;
+    let updates = MenuItem::with_id(app, "update", "Verificar atualizações", true, None::<&str>)?;
+    app.manage(update::TrayItem(updates.clone()));
     let separator = PredefinedMenuItem::separator(app)?;
+    let separator2 = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &autostart, &separator, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open,
+            &lock_now,
+            &separator,
+            &lock_settings,
+            &autostart,
+            &updates,
+            &separator2,
+            &quit,
+        ],
+    )?;
 
     let mut tray = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip(APP_NAME)
@@ -272,6 +341,16 @@ fn create_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "open" => show_main(app),
+            "lock" => {
+                let app = app.clone();
+                std::thread::spawn(move || lock::lock_now(&app));
+            }
+            "lock-settings" => {
+                show_main(app);
+                let app = app.clone();
+                std::thread::spawn(move || lock::open_settings(&app));
+            }
+            "update" => update::install(app),
             "autostart" => toggle_autostart(app, &autostart),
             "quit" => app.exit(0),
             _ => {}
