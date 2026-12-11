@@ -1,0 +1,15 @@
+{
+  "name": "whatsapp-lite",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Wrapper Tauri v2 do WhatsApp Web para uso pessoal no Windows 11",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}
