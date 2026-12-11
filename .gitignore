@@ -2,3 +2,7 @@ node_modules/
 src-tauri/target/
 src-tauri/gen/
 icon-src/old/
+
+# Chave de assinatura das atualizações: só local, nunca no git.
+.keys/
+*.key
