@@ -65,6 +65,7 @@ pub fn run() {
         .manage(UnreadCount::default())
         .manage(lock::LockState::default())
         .manage(update::Pending::default())
+        .manage(memory::State::default())
         .invoke_handler(tauri::generate_handler![
             lock::lock_info,
             lock::unlock,
@@ -87,6 +88,7 @@ pub fn run() {
                 lock::lock_now(app.handle());
             }
             lock::start_idle_watch(app.handle().clone());
+            memory::start_watch(app.handle().clone());
             update::check_later(app.handle());
             Ok(())
         })
@@ -117,7 +119,11 @@ pub fn run() {
                     }
                 }
                 // O Windows descarta o overlay quando o botão da barra é recriado.
-                WindowEvent::Focused(true) => apply_overlay(window.app_handle()),
+                WindowEvent::Focused(true) => {
+                    apply_overlay(window.app_handle());
+                    memory::set_focused(window.app_handle(), true);
+                }
+                WindowEvent::Focused(false) => memory::set_focused(window.app_handle(), false),
                 _ => {}
             }
         })
@@ -150,6 +156,7 @@ fn create_main_window(app: &AppHandle, visible: bool) -> tauri::Result<()> {
     // Registrado antes de o laço de eventos voltar a rodar, ou seja, antes de
     // qualquer pedido de permissão da página poder ser entregue.
     permissions::attach(&window)?;
+    memory::tune(&window)?;
     bridge::attach(&window)
 }
 

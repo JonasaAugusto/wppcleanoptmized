@@ -1,6 +1,6 @@
 # WhatsApp Lite
 
-Cliente leve do WhatsApp Web para Windows 10/11. Ele usa o WebView2, que já vem com o Windows, então não é um Electron. O app é mais leve e mais silencioso que o WhatsApp Desktop oficial, e lembra todas as suas preferências.
+Cliente leve do WhatsApp Web para Windows 10/11. Ele usa o WebView2, que já vem com o Windows, então não é um Electron. O app é menor e mais silencioso que o WhatsApp Desktop oficial, ocupa menos RAM quando está em segundo plano e lembra todas as suas preferências.
 
 ## Baixar e instalar (1 minuto)
 
@@ -27,7 +27,7 @@ Não precisa de permissão de administrador: o app é instalado só para o seu u
 | **Bloqueio com senha** | Bloqueie ao abrir, depois de X minutos sem usar o PC ou na hora com `Ctrl+Shift+L`. A senha fica só como hash PBKDF2-SHA256 (600 mil iterações) e é verificada fora da página. Depois de 3 erros, a espera para tentar de novo vai crescendo. Não bloqueia sozinho durante uma chamada. |
 | **Exportar/importar tema** | Salve suas cores num `.json` e carregue em outro PC. |
 | **Largura por modo** | A lista de conversas lembra uma largura para a janela normal e outra para a maximizada. |
-| **Menos memória na bandeja** | Escondido, o app avisa o Chromium para liberar caches (alvo de memória baixo). As mensagens e chamadas continuam chegando. |
+| **Menos memória em segundo plano** | Na bandeja, ou com a janela aberta mas sem foco há 1 minuto, o app devolve memória ao Windows (alvo de memória baixo do WebView2). As mensagens e chamadas continuam chegando. |
 | **Atualização automática** | Ao abrir, o app procura uma versão nova e oferece instalar. Só aceita pacotes assinados. |
 | **Bandeja do sistema** | Fechar a janela deixa o app na bandeja, e as notificações continuam chegando. O ícone mostra quantas mensagens não lidas há. Clique com o botão direito para *Iniciar com o Windows* ou *Sair*. |
 | **Links** | Links externos abrem no seu navegador padrão. |
@@ -36,33 +36,61 @@ As preferências ficam em `%APPDATA%\dev.local.whatsapplite\settings.json`.
 
 ## Desempenho (medido, não estimado)
 
-Medido em 11/12/2026 num Windows 11 Pro, com a mesma conta logada nos dois apps, cada um aberto sozinho. A RAM é a soma de todos os processos do app (incluindo os do WebView2), 45 s depois de abrir.
+Medido em 11/12/2026 num Windows 11 Pro (16 GB, com outros programas abertos e cerca de 1 GB de RAM livre), com a mesma conta logada nos dois apps, cada um aberto sozinho. Os números são a soma de todos os processos do app, incluindo os do WebView2. Cada faixa mostra o menor e o maior valor das execuções (de 1 a 4 por situação).
 
-| | WhatsApp Lite 1.1 | WhatsApp Desktop oficial 2.2647 |
-|---|---|---|
-| Download | **2,0 MB** (instalador) | Microsoft Store |
-| Espaço em disco | **~5 MB** (exe) | 219 MB |
-| Tempo até a janela aparecer | **4,4 s** | 6,3 s |
-| RAM privada logo após abrir | 920 MB | **491 MB** |
-| Processos | 8 | 7 |
+Duas medidas de memória aparecem na tabela:
+- **RAM em uso** (*working set*): memória física ocupada naquele momento. A parte privada dela é a coluna "Memória" do Gerenciador de Tarefas.
+- **Memória reservada** (*commit* privado): tudo o que o app alocou, esteja na RAM ou no arquivo de paginação.
+
+| | WhatsApp Lite 1.1 | WhatsApp Lite 1.2 | WhatsApp Desktop oficial 2.2647 |
+|---|---|---|---|
+| Download | 2,0 MB | **2,0 MB** (instalador) | Microsoft Store |
+| Espaço em disco | ~5 MB | **~5 MB** (exe) | 219 MB |
+| Tempo até a janela aparecer | 2,0 a 4,6 s | **2,7 a 4,4 s** | 3,5 a 9,0 s |
+| Processos | 8 | 8 | 7 a 8 |
+| **Janela em uso (com foco), de 45 s a 150 s** | | | |
+| RAM em uso | 1018 a 1150 MB | 813 a 816 MB | 751 a 779 MB |
+| RAM privada (Gerenciador de Tarefas) | 569 a 662 MB | 459 a 471 MB | **262 a 289 MB** |
+| **Janela aberta, sem foco há 2 a 3 min** | | | |
+| RAM em uso | 1112 a 1123 MB | **153 a 255 MB** | 746 a 799 MB |
+| RAM privada (Gerenciador de Tarefas) | 620 a 632 MB | **59 a 100 MB** | 258 a 274 MB |
+| **Janela fechada (bandeja), depois de 60 a 75 s** | | | |
+| RAM em uso | 212 MB | 211 a 348 MB | o app encerra |
+| RAM privada (Gerenciador de Tarefas) | 74 MB | 80 a 156 MB | o app encerra |
+| **Memória reservada (commit), em qualquer situação** | 721 a 907 MB | 749 a 827 MB | **454 a 538 MB** |
 
 O que esses números mostram:
-- **Tamanho e abertura:** o Lite é cerca de 40× menor em disco e abre a janela cerca de 30% mais rápido. Ele usa o WebView2, que já vem no Windows, em vez de trazer um navegador próprio.
-- **RAM:** nesta medição, logo depois de abrir, o Lite usou **mais** memória que o app oficial. O Lite roda o WhatsApp Web completo, que nos primeiros segundos sincroniza as conversas. O app oficial usa partes nativas. Para reduzir isso, o Lite libera memória quando está escondido na bandeja. Novas medições, com o app ocioso por mais tempo e na bandeja, entram aqui conforme forem feitas.
+- **Tamanho e abertura:** o Lite é cerca de 40× menor em disco e, na maioria das execuções, mostra a janela antes do app oficial. Ele usa o WebView2, que já vem no Windows, em vez de trazer um navegador próprio.
+- **Em segundo plano o Lite 1.2 ocupa bem menos RAM que o oficial.** Depois de 1 minuto sem foco, a janela continua aberta e recebendo mensagens, mas o app devolve a memória ao Windows: de 153 a 255 MB, contra 746 a 799 MB do oficial e mais de 1,1 GB do Lite 1.1. Como um mensageiro passa quase o tempo todo em segundo plano, é a situação mais comum.
+- **Com a janela em uso, o Lite ainda perde.** A RAM total ficou um pouco acima da do oficial (813 a 816 MB contra 751 a 779 MB) e a parte privada é bem maior (459 a 471 MB contra 262 a 289 MB). Ainda assim, são de 200 a 340 MB de RAM em uso a menos que no Lite 1.1. Esta situação do Lite 1.2 foi medida em uma única execução.
+- **Na memória reservada o Lite perde em qualquer situação, e a versão 1.2 não mudou isso.** O Lite roda o WhatsApp Web completo: só o processo da página reserva cerca de 450 MB, com 9 *web workers* (5 deles do WebAssembly das chamadas) e um segundo processo para o *service worker*. O app oficial carrega uma variante da página com chamadas em código nativo, e o processo da página dele reserva cerca de 175 MB. Nenhuma flag do Chromium testada reduziu isso sem quebrar algo (veja abaixo).
+- **Na bandeja o Lite 1.2 não melhorou em relação ao 1.1:** o mecanismo é o mesmo. O app oficial não tem esse modo na configuração testada: ao fechar a janela, os processos dele terminaram.
+- **Custo do modo de segundo plano:** a memória devolvida vai para o arquivo de paginação. Ao voltar para a janela, o Windows traz de volta o que for usado, o que pode causar um pequeno atraso no primeiro clique.
 
-Como medir no seu PC: some o *working set privado* de `whatsapp-lite.exe` e de todos os `msedgewebview2.exe` filhos dele (Gerenciador de Tarefas → Detalhes, ou `Get-Process` + `Win32_Process.ParentProcessId` no PowerShell).
+Como medir no seu PC: some o *working set* (ou o *working set privado*) de `whatsapp-lite.exe` e de todos os `msedgewebview2.exe` filhos dele (Gerenciador de Tarefas → Detalhes, ou `Get-Process` + `Win32_Process.ParentProcessId` no PowerShell).
+
+### O que foi testado e descartado
+
+Cada item foi medido da mesma forma. Nenhum reduziu a memória além da variação normal entre execuções (cerca de ±80 MB na memória reservada), então nenhum entrou no app:
+- `--js-flags=--scavenger_max_new_space_capacity_mb=8` (usada pelo app oficial) e `--js-flags=--optimize-for-size`.
+- Pressão de memória simulada (`msWebView2SimulateMemoryPressureWhenInactive`) e `--enable-low-end-device-mode`.
+- Desligar o processo reserva do Chromium (`SpareRendererForSitePerProcess`): o segundo processo é do *service worker* do WhatsApp, não um reserva.
+- `--js-flags=--lite-mode` baixou a memória reservada em cerca de 150 MB, mas desliga o WebAssembly (usado nas chamadas) e deixou o JavaScript cerca de 6× mais lento num teste simples. Descartada.
+- Desligar preenchimento automático, salvar senhas, checagem de reputação e prevenção de rastreamento não mudou a memória de forma mensurável. Ficou no app porque são recursos que ele não usa.
+- A verificação de atualização não é a causa: o processo do próprio app (Rust, com bandeja e atualizador) reserva 8 MB. O resto é do WebView2.
 
 ### Otimizações no código
 
 - **Sem Electron:** o Lite usa Tauri 2 + Rust com o WebView2 do sistema. O binário tem cerca de 5 MB, compilado com LTO, `opt-level = "s"`, `panic = "abort"` e símbolos removidos.
 - **Script injetado único**, em JS puro e sem framework (cerca de 30 KB). Usa um único `MutationObserver`, agrupado por quadro (`requestAnimationFrame`).
 - **Tema e desfoque só em CSS**, trocando variáveis no `<html>`. Nenhum elemento do WhatsApp é removido ou reescrito.
-- **Segundo plano:** escondida, a webview fica invisível para o Chromium, com alvo de memória baixo. O app não usa suspensão, para não perder mensagens e chamadas.
+- **Segundo plano:** escondida na bandeja, a webview fica invisível para o Chromium, com alvo de memória baixo. Com a janela aberta mas sem foco há 1 minuto, o alvo de memória também baixa, e volta ao normal assim que a janela recebe foco. Isso não acontece durante uma chamada nem enquanto algum áudio toca. O app não usa suspensão, para não perder mensagens e chamadas.
+- **Enxugada depois de abrir:** 30 s depois de abrir, o app pede uma vez ao Chromium para liberar o que só a carga inicial usou.
 - **Preferências em um arquivo JSON**, gravado de forma atômica (arquivo temporário + rename) e revalidado no Rust.
 
 ## Qualidade
 
-- 22 testes automatizados em Rust: regras de origem, permissões, preferências, hash de senha e espera após erros.
+- 23 testes automatizados em Rust: regras de origem, permissões, preferências, hash de senha, espera após erros e alvo de memória.
 - **CI no GitHub Actions** a cada push: `cargo fmt --check`, `clippy -D warnings`, testes e checagem de sintaxe dos scripts injetados.
 - **Release** pelo workflow manual *Release*. Ele compila, assina e publica o instalador e o `latest.json` do atualizador. Precisa dos secrets `TAURI_SIGNING_PRIVATE_KEY` e `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
