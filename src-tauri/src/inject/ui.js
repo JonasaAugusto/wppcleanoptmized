@@ -129,11 +129,40 @@
   }
 
   // ------------------------------------------------------------------- CSS
-  const NAME_SEL = '[data-testid="cell-frame-title"], [data-testid="conversation-info-header-chat-title-name"], [data-testid="chat-subtitle"]';
-  const MSG_SEL = '[data-testid="cell-frame-secondary"], #main :is([data-pre-plain-text], .copyable-text):not(header *, footer *, .copyable-text *)';
+  // Bloco da mensagem citada numa resposta e a barra "respondendo a" acima da
+  // caixa de digitar. Numa resposta de texto o bloco fica dentro do texto do
+  // balão e já sai desfocado com ele; numa resposta de áudio, figurinha ou
+  // mídia sem legenda só a prévia era desfocada e o nome do contato citado
+  // ficava à mostra.
+  const QUOTE = '[data-testid~="quoted-message"]';
+  const NAME_SEL = [
+    '[data-testid="cell-frame-title"]', '[data-testid="conversation-info-header-chat-title-name"]', '[data-testid="chat-subtitle"]',
+    // Autor: o contato da mensagem citada e o remetente nos grupos. A linha
+    // inteira leva junto o número ou "~ nome" que aparece ao lado.
+    'div:has(> [data-testid~="author"])', '[data-testid~="author"]:not(div > *)',
+    // Cartão de contato enviado, nome no visualizador de status e nome e
+    // telefone nos dados do contato.
+    '#main :is([data-testid*="vcard"], [data-testid*="contact-card"]) [dir="auto"]:not([data-testid~="msg-meta"] *)',
+    '[data-testid="status-player-contact-name"]',
+    '[data-testid="chat-info-drawer"] :is(span.selectable-text, [data-testid~="contact-info-subtitle"])',
+  ].join(", ");
+  const MSG_SEL = [
+    '[data-testid="cell-frame-secondary"]',
+    `#main :is([data-pre-plain-text], .copyable-text):not(header *, footer *, .copyable-text *, ${QUOTE} *)`,
+    // O bloco citado inteiro (nome, ícone, prévia e miniatura), quando não
+    // está dentro de um texto que já sai desfocado.
+    `#main ${QUOTE}:not(header *, footer *, [data-pre-plain-text] *, .copyable-text *, ${QUOTE} *)`,
+    // Barra "respondendo a": o bloco mais externo com "quote" no testid, nunca
+    // a caixa de digitar.
+    '#main footer [data-testid*="quote"]:not(:has([contenteditable]), [contenteditable] *, [data-testid*="quote"]:not(:has([contenteditable])) *)',
+  ].join(", ");
   // Avatares com anel de status são <svg><image>. A barra de ícones fica de
-  // fora (o ícone do Meta AI também é uma imagem).
-  const PHOTO_SEL = ':is(#pane-side, #main, [data-testid="drawer-right"], [data-testid="drawer-left"]) :is(img:not(.emoji, [data-plain-text]), video, svg:has(image))';
+  // fora (o ícone do Meta AI também é uma imagem). A miniatura da mensagem
+  // citada é um fundo (background-image), não um <img>.
+  const PHOTO_SEL = [
+    ':is(#pane-side, #main, [data-testid="drawer-right"], [data-testid="drawer-left"]) :is(img:not(.emoji, [data-plain-text]), video, svg:has(image))',
+    `#main ${QUOTE} [style*="background-image"][style*="url("]`,
+  ].join(", ");
   const BLUR_RULE = "filter: blur(var(--wl-blur, 8px)) !important; transition: filter .15s ease;";
   const REVEAL = (sel) => `html[data-wl-hover] :is(${sel}):hover { filter: none !important; }`;
 
@@ -149,10 +178,13 @@
 
     html[data-wl-blur~="names"] :is(${NAME_SEL}) { ${BLUR_RULE} }
     html[data-wl-blur~="messages"] :is(${MSG_SEL}) { ${BLUR_RULE} }
-    html[data-wl-blur~="photos"] ${PHOTO_SEL} { ${BLUR_RULE} }
+    html[data-wl-blur~="photos"] :is(${PHOTO_SEL}) { ${BLUR_RULE} }
     ${REVEAL(NAME_SEL)}
     ${REVEAL(MSG_SEL)}
     ${REVEAL(PHOTO_SEL)}
+    /* Nome ou foto dentro de algo que já sai desfocado (o nome na mensagem
+       citada, por exemplo) não leva um segundo desfoque por cima. */
+    html[data-wl-blur~="messages"] :is(${MSG_SEL}) :is(${NAME_SEL}, ${PHOTO_SEL}) { filter: none !important; }
 
     .wl-rail-item { display: flex; align-items: center; justify-content: center; width: 40px; height: 40px; flex: none; }
     .wl-rail-btn { all: unset; box-sizing: border-box; width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; cursor: pointer;
@@ -580,8 +612,8 @@
     const b = state.blur;
     const update = (change) => { change(); applyState(); save(); refresh(); };
     const options = h("div", {},
-      switchRow("Nomes dos contatos", "Lista, cabeçalho da conversa e status", b.names, (v) => update(() => (b.names = v))),
-      switchRow("Mensagens", "Texto das mensagens e prévias na lista", b.messages, (v) => update(() => (b.messages = v))),
+      switchRow("Nomes dos contatos", "Lista, cabeçalho, status, grupos e citações", b.names, (v) => update(() => (b.names = v))),
+      switchRow("Mensagens", "Texto, respostas citadas e prévias na lista", b.messages, (v) => update(() => (b.messages = v))),
       switchRow("Fotos", "Fotos de perfil, imagens e vídeos", b.photos, (v) => update(() => (b.photos = v))),
       h("div", { class: "wl-section" }, "Ajustes"),
       (() => {
