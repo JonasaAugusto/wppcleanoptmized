@@ -1,0 +1,42 @@
+name: Instalador de teste
+
+# Gera só o WhatsApp-Lite-Setup.exe de uma tag, sem publicar release e sem o
+# pacote do atualizador (não precisa da chave de assinatura). O app instalado
+# continua com a chave pública e aceita as próximas atualizações assinadas.
+# O .exe fica em Actions > (esta execução) > Artifacts por 14 dias.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag ou branch a compilar (ex. v1.3.0)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  instalador:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Build sem o pacote do atualizador
+        shell: bash
+        run: |
+          echo '{"bundle":{"createUpdaterArtifacts":false}}' > sem-atualizador.json
+          npm run tauri build -- --config sem-atualizador.json
+          cp src-tauri/target/release/bundle/nsis/*-setup.exe WhatsApp-Lite-Setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WhatsApp-Lite-Setup-${{ inputs.tag }}
+          path: WhatsApp-Lite-Setup.exe
+          retention-days: 14
