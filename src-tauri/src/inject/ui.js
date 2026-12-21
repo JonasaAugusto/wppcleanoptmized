@@ -1,7 +1,8 @@
 // Interface própria do WhatsApp Lite dentro da página: largura ajustável da
 // lista de conversas, desfoque de privacidade, editor de cores do tema, fotos
-// das outras contas na barra de ícones, o "Sincronizar" do menu ⋮ e o
-// "Voltar" na tela do QR code de uma conta adicionada.
+// das outras contas na barra de ícones, o "Sincronizar" do menu ⋮, o
+// "Voltar" na tela do QR code e o item do WhatsApp Lite (versão e
+// atualização) nas Configurações do WhatsApp.
 //
 // Cada conta tem a sua janela com este mesmo script. O host repassa a todas
 // as mudanças de preferência feitas em qualquer uma.
@@ -261,6 +262,7 @@
       color: var(--WDS-content-default, #fafafa); font: 14.5px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
     .wl-menu-item:hover { background: var(--WDS-surface-highlight, rgba(255,255,255,.1)); }
     .wl-menu-item svg { width: 20px; height: 20px; }
+    .wl-menu-label { margin-left: 14px; color: var(--WDS-content-default, #fafafa); font: 14.5px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; white-space: nowrap; }
     /* Atualização: notas da versão e barra de progresso (div, não <progress>:
        o Sincronizar usa o <progress> do WhatsApp para saber se terminou). */
     .wl-notes { white-space: pre-line; margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; font-size: 13px;
@@ -282,6 +284,23 @@
     .wl-back:focus-visible { box-shadow: 0 0 0 2px #fff, 0 0 0 4px #0a0a0a; }
     .wl-back:disabled { opacity: .6; cursor: progress; }
     .wl-back svg { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+    /* Item do WhatsApp Lite nas Configurações do WhatsApp: cópia visual de um
+       item nativo; estas regras só completam a cópia (ou desenham o item
+       inteiro quando a cópia não serve). */
+    [data-wl-settings] { cursor: pointer; }
+    [data-wl-settings]:focus-visible { outline: 2px solid var(--WDS-accent, #21c063); outline-offset: -2px; }
+    [data-wl-settings] .wl-set-icon { fill: none !important; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    [data-wl-settings].wl-set-new .wl-set-icon { color: var(--WDS-accent, #21c063); }
+    .wl-set-item { all: unset; box-sizing: border-box; display: flex; align-items: center; width: 100%; min-height: 64px; cursor: pointer;
+      font: 14px/1.35 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: var(--WDS-content-default, #fafafa); }
+    .wl-set-item:hover { background: var(--WDS-surface-highlight, rgba(255,255,255,.06)); }
+    .wl-set-item .wl-set-icon { width: 24px; height: 24px; flex: none; margin: 0 20px 0 24px; color: var(--WDS-content-deemphasized, #aaa); }
+    .wl-set-text { display: flex; flex-direction: column; min-width: 0; padding: 12px 24px 12px 0; }
+    .wl-set-title { font-size: 16px; }
+    .wl-set-sub { font-size: 13.5px; color: var(--WDS-content-deemphasized, #aaa); }
+    .wl-ok { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--WDS-accent, #21c063); white-space: nowrap; }
+    .wl-btn.wl-ok { color: var(--WDS-accent, #21c063); }
+    .wl-ok svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
     .wl-bar > span { display: block; height: 100%; border-radius: 3px; background: var(--WDS-accent, #21c063); transition: width .2s ease; }
     .wl-bar.wl-indet > span { width: 30%; animation: wl-indet 1.2s ease-in-out infinite; }
     @keyframes wl-indet { from { transform: translateX(-100%) } to { transform: translateX(340%) } }
@@ -301,19 +320,38 @@
     return el;
   }
 
+  /** "#rrggbb" -> [r, g, b]. */
+  const channels = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  /** "#rrggbb" -> "r, g, b". */
+  const rgbOf = (hex) => channels(hex).join(", ");
+  /** Mistura em sRGB (o mesmo que color-mix(in srgb, a p%, b)), em #rrggbb. */
+  const mixHex = (a, p, b) => {
+    const x = channels(a), y = channels(b);
+    return "#" + x.map((v, i) => Math.round(v * p + y[i] * (1 - p)).toString(16).padStart(2, "0")).join("");
+  };
+
   function themeCss() {
     if (!state.theme.enabled) return "";
     const decl = [];
     for (const slot of SLOTS) {
       const c = state.theme.colors[slot.id];
       if (!c || !HEX.test(c)) continue;
-      for (const v of slot.vars) decl.push(`${v}: ${c} !important;`);
+      // O WhatsApp também usa as cores como "r, g, b" em rgba(var(--X-RGB), a)
+      // (WDS) ou rgba(var(--x-rgb), a) (variáveis antigas): sem o par, essas
+      // partes ficam com a cor do tema original. A mais visível é o brilho
+      // sobre o logo na tela de carregamento, que virava dois blocos cinza.
+      const put = (v, hex) => decl.push(`${v}: ${hex} !important; ${v}-RGB: ${rgbOf(hex)} !important; ${v}-rgb: ${rgbOf(hex)} !important;`);
+      for (const v of slot.vars) put(v, c);
       if (slot.id === "accent") {
-        decl.push(`--WDS-accent-deemphasized: color-mix(in srgb, ${c} 28%, #000) !important;`);
-        decl.push(`--WDS-components-filter-surface-selected: color-mix(in srgb, ${c} 28%, #000) !important;`);
-        decl.push(`--WDS-accent-emphasized: color-mix(in srgb, ${c} 35%, #fff) !important;`);
+        put("--WDS-accent-deemphasized", mixHex(c, 0.28, "#000000"));
+        put("--WDS-components-filter-surface-selected", mixHex(c, 0.28, "#000000"));
+        put("--WDS-accent-emphasized", mixHex(c, 0.35, "#ffffff"));
       }
     }
+    // Logo da tela de carregamento: o WhatsApp o pinta com 10% de preto (tema
+    // claro) ou 20% de branco (escuro); sobre um fundo do tema, segue o texto.
+    const text = state.theme.colors.text;
+    if (text && HEX.test(text)) decl.push(`--startup-icon: color-mix(in srgb, ${text} 20%, transparent) !important;`);
     // As variáveis do tema ficam no <html>; !important vence a definição original.
     return decl.length ? `html:root { ${decl.join(" ")} }` : "";
   }
@@ -379,6 +417,10 @@
     sync: ["M20 11a8 8 0 0 0-14.3-4.9L4 8", "M4 3.5V8h4.5", "M4 13a8 8 0 0 0 14.3 4.9L20 16", "M20 20.5V16h-4.5"],
     // Seta para a esquerda.
     back: ["M19 12H5", "M11 6l-6 6 6 6"],
+    // Seta para baixo numa bandeja: baixar a versão nova.
+    download: ["M12 3.5v11", "M7.5 10.5l4.5 4.5 4.5-4.5", "M4.5 19.5h15"],
+    // Visto dentro do círculo: atualizado.
+    check: ["M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z", "M8.2 12.3l2.6 2.6 5-5.2"],
   };
 
   /** Balão do WhatsApp com o fone, e um "+" no canto: abrir mais uma conta. */
@@ -440,6 +482,12 @@
         photo: typeof a.photo === "string" && a.photo.startsWith("https://") ? a.photo : "",
         unread: Math.max(0, Number(a.unread) || 0),
         fresh: a.fresh === true,
+        // Já apareceu logada neste computador (a marca fica mesmo no QR code).
+        linked: a.linked === true,
+        // Página dela no QR code agora (o host já manda sem foto).
+        offline: a.offline === true,
+        // O mesmo WhatsApp desta janela (o número vinculado duas vezes).
+        same: a.same === true,
       })),
       // Conta para onde o "Voltar" do QR code leva; vazio = sem botão.
       back: typeof d.back === "string" ? d.back : "",
@@ -472,6 +520,7 @@
     if (src.startsWith("https://") && src !== photoSent) {
       photoSent = src;
       send("accountPhoto", { photo: src });
+      renderAccounts();
     }
     if (!profile || document.querySelector('[data-wl-rail="accounts"]')) return;
     const add = h("button", { type: "button", class: "wl-rail-btn wl-add-wa", title: "Adicionar outra conta do WhatsApp", "aria-label": "Adicionar outra conta do WhatsApp",
@@ -480,13 +529,24 @@
     renderAccounts();
   }
 
+  /** Caminho da foto (o arquivo); a query do CDN muda a cada sessão. */
+  function photoPath(url) {
+    try { return url ? new URL(url).pathname : ""; } catch (_) { return ""; }
+  }
+
+  // A barra mostra as OUTRAS contas. Uma conta que é o mesmo WhatsApp desta
+  // janela (`same`, decidido pelo host com as fotos das duas páginas logadas)
+  // não aparece; e nenhuma conta aparece com a foto desta, nem antes de o host
+  // responder: no lugar vai o número dela.
   function renderAccounts() {
     const box = document.querySelector('[data-wl-rail="accounts"] .wl-acct-list');
     if (!box) return;
-    box.replaceChildren(...accounts.list.filter((a) => a.id !== accounts.self).map((a) => {
-      const label = "Conta " + a.n + (a.unread ? ": " + unreadText(a.unread) : "");
+    const mine = photoPath(photoSent);
+    box.replaceChildren(...accounts.list.filter((a) => a.id !== accounts.self && !a.same).map((a) => {
+      const label = "Conta " + a.n + (a.offline ? " (desconectada)" : "") + (a.unread ? ": " + unreadText(a.unread) : "");
       const number = h("span", { class: "wl-acct-n", "aria-hidden": "true" }, String(a.n));
-      const pic = a.photo ? h("img", { src: a.photo, alt: "", draggable: "false", referrerpolicy: "no-referrer", onerror: () => pic.replaceWith(number) }) : number;
+      const photo = a.photo && !(mine && photoPath(a.photo) === mine) ? a.photo : "";
+      const pic = photo ? h("img", { src: photo, alt: "", draggable: "false", referrerpolicy: "no-referrer", onerror: () => pic.replaceWith(number) }) : number;
       const btn = h("button", { type: "button", class: "wl-rail-btn wl-acct", title: label + "\nClique para abrir. Botão direito: opções.", "aria-label": label,
         onclick: () => send("switchAccount", { id: a.id }),
         oncontextmenu: (e) => { e.preventDefault(); openAccountDialog(a); } },
@@ -499,6 +559,7 @@
     const isSelf = a.id === accounts.self;
     const main = a.id === "main";
     showDialog("Conta " + a.n, [
+      a.same ? h("p", { class: "wl-text" }, "Esta conta é o mesmo WhatsApp da conta aberta aqui: o mesmo número foi conectado duas vezes neste computador.") : null,
       h("p", { class: "wl-text" }, main
         ? "Conta principal. Para sair dela, use ⋮ > Desconectar dentro da própria conta."
         : "Remover apaga a sessão desta conta neste computador; as outras contas não mudam. Para o celular também tirar este computador da lista de aparelhos conectados, antes use ⋮ > Desconectar dentro da conta."),
@@ -509,15 +570,18 @@
   }
 
   // --------------------------------------- "Voltar" na tela do QR code
-  // Conta extra parada no QR code (acabou de ser adicionada, ou foi
-  // desconectada pelo celular). O host diz para qual conta o botão leva
-  // (`back`, vazio na principal e com uma conta só) e decide o resto: a conta
-  // que nunca foi vinculada sai e tem a sessão apagada; uma já vinculada só
-  // fica para trás, ainda na barra.
+  // Qualquer conta parada no QR code (acabou de ser adicionada, foi
+  // desconectada pelo celular, ou é a principal deslogada com outra conta
+  // vinculada). O host diz para qual conta o botão leva (`back`; vazio = sem
+  // botão, como na principal sozinha) e decide o resto: a conta que nunca foi
+  // vinculada sai e tem a sessão apagada; as outras só ficam para trás, ainda
+  // na barra.
   const QR_SEL = '[data-testid="link-device-qr-code"]';
   // Conta logada: barra de ícones ou lista de conversas na tela.
   const LINKED_SEL = '[data-testid="navbar-footer-section"], [data-testid="navbar-primary-section"], #side, #pane-side';
-  let linkedSent = false;
+  // Estado de login avisado ao host: "linked", "qr" ou "" (carregando, nada avisado).
+  let login = "";
+  let loginTimer = 0;
   let backBtn = null;
   let backTimer = 0;
 
@@ -532,22 +596,28 @@
     backTimer = setTimeout(() => { if (backBtn) backBtn.disabled = false; }, 3000);
   }
 
-  // Avisa o host, uma vez por carga, que a conta está logada (deixa de ser
-  // "conta nova"). Também chamada direto pelo observador: com a janela
-  // escondida o requestAnimationFrame do tick() fica parado.
-  function checkLinked() {
-    const linked = !!document.querySelector(LINKED_SEL);
-    if (linked && !linkedSent) {
-      linkedSent = true;
-      send("accountLinked");
+  // Confere se a conta está logada ou no QR code e avisa o host quando muda:
+  // logada deixa de ser "conta nova"; no QR code, a foto gravada dela sai da
+  // barra das outras contas. Duas consultas por id/testid; roda no tick (no
+  // máximo uma vez por quadro) e, pelo observador, no máximo a cada 250 ms
+  // (checkLoginSoon): com a janela escondida o requestAnimationFrame para.
+  function checkLogin() {
+    const now = document.querySelector(LINKED_SEL) ? "linked" : document.querySelector(QR_SEL) ? "qr" : "";
+    if (now && now !== login) {
+      login = now;
+      send(now === "linked" ? "accountLinked" : "accountUnlinked");
     }
-    return linked;
+    return now;
+  }
+  function checkLoginSoon() {
+    if (!loginTimer) loginTimer = setTimeout(() => { loginTimer = 0; checkLogin(); }, 250);
   }
 
   function ensureBack() {
-    const linked = checkLinked();
+    const now = checkLogin();
     const target = accounts.back ? accounts.list.find((a) => a.id === accounts.back) : null;
-    const show = !!target && !linked && accounts.self !== "main" && !!document.querySelector(QR_SEL);
+    // Quem tem "Voltar" é o host que decide, inclusive a principal.
+    const show = !!target && target.id !== accounts.self && now === "qr";
     if (!show) {
       if (backBtn) backBtn.remove();
       return;
@@ -555,7 +625,7 @@
     const me = accounts.list.find((a) => a.id === accounts.self);
     const label = me && me.fresh
       ? "Voltar para a Conta " + target.n + " sem adicionar esta conta"
-      : "Voltar para a Conta " + target.n + " (esta conta continua na barra)";
+      : "Voltar para a Conta " + target.n + " (esta conta continua na barra e pode ser conectada depois)";
     if (!backBtn) backBtn = h("button", { type: "button", class: "wl-back", "data-wl-back": "", onclick: goBack }, icon(ICONS.back), h("span", {}, "Voltar"));
     if (backBtn.title !== label) {
       backBtn.title = label;
@@ -766,7 +836,8 @@
       h("div", { class: "wl-section" }, "Contas"),
       ...accounts.list.map((a) => h("div", { class: "wl-row" },
         h("span", { class: "wl-label" }, "Conta " + a.n + (a.id === accounts.self ? " (esta)" : ""),
-          h("small", {}, [a.id === "main" ? "Principal" : "", a.unread ? unreadText(a.unread) : ""].filter(Boolean).join(" · ") || null)),
+          h("small", {}, [a.id === "main" ? "Principal" : "", a.same ? "mesmo WhatsApp desta conta (número conectado duas vezes)" : "",
+            a.offline ? "desconectada (QR code)" : "", a.unread && !a.same ? unreadText(a.unread) : ""].filter(Boolean).join(" · ") || null)),
         a.id === accounts.self ? null : h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); send("switchAccount", { id: a.id }); } }, "Abrir"),
         a.id === "main" ? null : h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); send("removeAccount", { id: a.id }); } }, "Remover"))),
       h("div", { class: "wl-row" },
@@ -849,6 +920,8 @@
   // configurações do WhatsApp Lite.
   let menuWatch = null;
   const MENU_LABEL = /^(menu|mais opções|more options)$/i;
+  const ITEM_SEL = "li, [role='menuitem']";
+  const DANGER_ITEM = /desconectar|sair|log ?out|sign ?out|apagar|excluir|delete/i;
 
   function isListMenuButton(btn) {
     if (btn.closest('#main, #pane-side, [data-wl-rail], .wl-backdrop, [data-testid="navbar-primary-section"], [data-testid="navbar-footer-section"]')) return false;
@@ -898,9 +971,13 @@
     const button = menuWatch.button;
     menuWatch = null;
     if (menu.querySelector("[data-wl-sync]")) return;
-    const items = menu.querySelectorAll("li, [role='menuitem']");
+    const items = menuItems(menu);
     const ref = items[items.length - 1];
-    const item = cloneMenuItem(ref) || h("li", { class: "wl-menu-item", role: "button", tabindex: "-1" }, syncIcon(), "Sincronizar");
+    if (!ref) return;
+    // O modelo é um item comum, não o último (em geral "Desconectar"), que
+    // pode ter estilo de ação perigosa.
+    const model = items.slice(0, -1).reverse().find((it) => !DANGER_ITEM.test(itemLabel(it))) || ref;
+    const item = cloneMenuItem(model) || fallbackMenuItem();
     item.setAttribute("data-wl-sync", "");
     const choose = (e) => {
       e.preventDefault(); e.stopPropagation();
@@ -911,6 +988,58 @@
     item.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") choose(e); }, true);
     // Antes do último item (em geral "Desconectar").
     ref.before(item);
+    // Se o rótulo copiado não aparecer (classe que o esconde, texto que vem
+    // de fora do item), troca pelo item próprio, que sempre mostra o texto.
+    requestAnimationFrame(() => {
+      if (!item.isConnected || item.matches(".wl-menu-item")) return;
+      const label = item.querySelector("[data-wl-sync-label]");
+      const box = item.getBoundingClientRect();
+      if (box.width < 1) return;
+      const r = label && label.getBoundingClientRect();
+      if (r && r.width >= 1 && r.height >= 1 && getComputedStyle(label).visibility !== "hidden" && label.textContent.trim()) return;
+      const own = fallbackMenuItem();
+      own.setAttribute("data-wl-sync", "");
+      own.addEventListener("click", choose, true);
+      own.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") choose(e); }, true);
+      item.replaceWith(own);
+    });
+  }
+
+  /** Itens do primeiro nível do menu (um <li> pode conter um [role=menuitem]). */
+  function menuItems(menu) {
+    return [...menu.querySelectorAll(ITEM_SEL)].filter((el) => {
+      const outer = el.parentElement && el.parentElement.closest(ITEM_SEL);
+      return !outer || !menu.contains(outer);
+    });
+  }
+
+  /**
+   * Nós de texto do rótulo de um item, fora de <svg>: os ícones do WhatsApp
+   * trazem <title>ic-...</title> dentro do <svg>, antes do rótulo. Prefere o
+   * texto fora de aria-hidden; se todo o texto estiver em aria-hidden (rótulo
+   * acessível só no aria-label), aceita esse.
+   */
+  function labelNodes(root) {
+    const collect = (skip) => {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode: (n) => n.nodeValue.trim() && !(n.parentElement && n.parentElement.closest(skip))
+          ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT,
+      });
+      const out = [];
+      while (walker.nextNode()) out.push(walker.currentNode);
+      return out;
+    };
+    const visible = collect('svg, [aria-hidden="true"], style, script');
+    return visible.length ? visible : collect("svg, style, script");
+  }
+
+  function itemLabel(it) {
+    return labelNodes(it).map((n) => n.nodeValue).join(" ").trim() || it.getAttribute("aria-label") || "";
+  }
+
+  /** Item próprio, com o estilo do WhatsApp Lite: ícone e texto sempre visíveis. */
+  function fallbackMenuItem() {
+    return h("li", { class: "wl-menu-item", role: "button", tabindex: "-1" }, syncIcon(), h("span", { "data-wl-sync-label": "" }, "Sincronizar"));
   }
 
   function syncIcon() {
@@ -920,25 +1049,37 @@
   }
 
   /** Copia a aparência de um item nativo: classes e estrutura, sem os ouvintes. */
-  function cloneMenuItem(ref) {
-    if (!ref) return null;
-    const item = ref.cloneNode(true);
+  function cloneMenuItem(model) {
+    if (!model) return null;
+    const item = model.cloneNode(true);
     for (const el of [item, ...item.querySelectorAll("*")]) {
-      for (const attr of ["id", "data-testid", "aria-label", "title", "aria-selected", "aria-checked", "data-icon"]) el.removeAttribute(attr);
+      for (const attr of ["id", "data-testid", "aria-label", "title", "aria-selected", "aria-checked", "aria-disabled", "data-icon"]) el.removeAttribute(attr);
     }
-    const walker = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
-    const texts = [];
-    while (walker.nextNode()) if (walker.currentNode.nodeValue.trim()) texts.push(walker.currentNode);
-    if (!texts.length) return null;
-    texts[0].nodeValue = "Sincronizar";
-    for (const t of texts.slice(1)) t.nodeValue = "";
-    const native = item.querySelector("svg");
+    // O rótulo é escolhido antes de trocar o ícone: o <title> do <svg> nativo
+    // é texto também, e escrever nele fazia "Sincronizar" sumir com o ícone.
+    const texts = labelNodes(item);
+    const svgs = [...item.querySelectorAll("svg")];
+    const native = svgs[0];
     if (native) {
       const svg = syncIcon();
       for (const attr of ["width", "height"]) if (native.getAttribute(attr)) svg.setAttribute(attr, native.getAttribute(attr));
       svg.setAttribute("class", ((native.getAttribute("class") || "") + " wl-sync-icon").trim());
       native.replaceWith(svg);
     }
+    // Setas, marcas e afins do modelo não valem para o Sincronizar.
+    for (const extra of svgs.slice(1)) extra.remove();
+    if (texts.length) {
+      texts[0].nodeValue = "Sincronizar";
+      for (const t of texts.slice(1)) t.nodeValue = "";
+      texts[0].parentElement.setAttribute("data-wl-sync-label", "");
+      return item;
+    }
+    // Sem rótulo em texto (só aria-label): rótulo próprio ao lado do ícone.
+    const icn = item.querySelector(".wl-sync-icon");
+    if (!icn) return null;
+    let anchor = icn;
+    while (anchor.parentElement && anchor.parentElement !== item && anchor.parentElement.children.length === 1) anchor = anchor.parentElement;
+    anchor.after(h("span", { "data-wl-sync-label": "", class: "wl-menu-label" }, "Sincronizar"));
     return item;
   }
 
@@ -1067,7 +1208,10 @@
   // O host procura versão nova ao abrir e a cada 12 horas. Achando, a conta da
   // frente mostra o aviso uma vez; "Depois" fecha até a próxima procura. O
   // botão "Atualizar agora" das configurações só existe com versão nova.
-  const upd = { state: "", version: "", notes: "", percent: null, error: false };
+  // `checked`: o host confirmou que não há versão nova (só então a página diz
+  // "Atualizado"); `checking`: procura pedida aqui, esperando a resposta.
+  const upd = { state: "", version: "", notes: "", percent: null, error: false, checked: false, checking: false, checkFailed: false };
+  let checkingTimer = 0;
   let updatePopupLater = false;
   let updateBody = null;
   let updateRowEl = null;
@@ -1075,14 +1219,26 @@
 
   function onUpdate(d) {
     if (typeof d.version === "string" && d.version) upd.version = d.version;
+    // O aviso de "nenhuma" e de erro sai só na conta que pediu e na da frente
+    // (`popup`), não em todas as janelas.
+    const asked = upd.checking || d.popup === true;
+    if (d.state === "none" || d.state === "checkError" || d.state === "available") {
+      upd.checking = false;
+      clearTimeout(checkingTimer);
+    }
     if (d.state === "none") {
       upd.state = "";
-      toast("Você já está na versão mais recente (" + appVersion + ").");
+      upd.checked = true;
+      upd.checkFailed = false;
+      // `quiet`: procura automática (ou estado repassado ao recarregar).
+      if (!d.quiet && asked) toast("Você já está na versão mais recente (" + appVersion + ").");
     } else if (d.state === "checkError") {
-      toast("Não foi possível procurar atualizações agora. Confira a internet e tente de novo.");
-      return;
+      upd.checkFailed = true;
+      if (asked) toast("Não foi possível procurar atualizações agora. Confira a internet e tente de novo.");
     } else if (d.state === "available") {
       upd.state = "available";
+      upd.checked = true;
+      upd.checkFailed = false;
       upd.notes = typeof d.notes === "string" ? d.notes : "";
       if (d.popup) {
         if (openDialog) updatePopupLater = true;
@@ -1103,6 +1259,17 @@
   }
 
   const updating = () => upd.state === "waitingCall" || upd.state === "progress" || upd.state === "installing";
+
+  /** Pede ao host para procurar versão nova; a resposta chega em onUpdate. */
+  function checkUpdate() {
+    if (upd.checking || updating()) return;
+    upd.checking = true;
+    send("checkUpdate");
+    // O host não responde se já estiver instalando: não fica "Procurando…" para sempre.
+    clearTimeout(checkingTimer);
+    checkingTimer = setTimeout(() => { upd.checking = false; refreshUpdateUi(); }, 60000);
+    refreshUpdateUi();
+  }
 
   function startUpdate() {
     upd.error = false;
@@ -1159,7 +1326,12 @@
     updateBody.replaceChildren(...parts);
   }
 
-  /** Linha "Atualizações" das configurações. */
+  /**
+   * Linha "Atualizações" das configurações. O lugar do botão à direita sempre
+   * diz o estado: "Atualizar agora" com versão nova, o progresso durante a
+   * atualização e, em dia, a versão do WhatsApp Lite com "Atualizado"
+   * (clicar procura de novo).
+   */
   function updateRow() {
     if (upd.state === "available") {
       return h("div", { class: "wl-row" },
@@ -1170,15 +1342,23 @@
       const detail = upd.state === "waitingCall" ? "Começa quando a chamada terminar."
         : upd.state === "installing" ? "Instalando; o app vai reiniciar."
         : "Baixando" + (upd.percent != null ? ": " + upd.percent + "%" : "…");
-      return h("div", { class: "wl-row" }, h("span", { class: "wl-label" }, "Atualizando para a versão " + upd.version, h("small", {}, detail)));
+      return h("div", { class: "wl-row" }, h("span", { class: "wl-label" }, "Atualizando para a versão " + upd.version, h("small", {}, detail)),
+        h("span", { class: "wl-ok", "data-wl-update-slot": "" }, h("span", { class: "wl-spin", "aria-hidden": "true" }), upd.percent != null && upd.state === "progress" ? upd.percent + "%" : "Atualizando"));
+    }
+    if (upd.state !== "failed" && upd.checked && !upd.checking) {
+      return h("div", { class: "wl-row" },
+        h("span", { class: "wl-label" }, "Atualizações", h("small", {}, "O app procura versão nova ao abrir e a cada 12 horas. Clique na versão para procurar de novo.")),
+        h("button", { type: "button", class: "wl-btn wl-ok", "data-wl-update-slot": "", title: "Procurar de novo", "aria-label": "WhatsApp Lite " + appVersion + ", atualizado. Procurar de novo",
+          onclick: checkUpdate }, icon(ICONS.check), "WhatsApp Lite " + appVersion + " · Atualizado"));
     }
     return h("div", { class: "wl-row" },
-      h("span", { class: "wl-label" }, "Você está na versão " + appVersion, h("small", {}, "O app procura versão nova ao abrir e a cada 12 horas.")),
-      h("button", { type: "button", class: "wl-btn", onclick: () => { send("checkUpdate"); toast("Procurando atualizações…"); } }, "Procurar atualizações"));
+      h("span", { class: "wl-label" }, "Você está na versão " + appVersion, h("small", {}, upd.checking ? "Procurando atualizações…" : "O app procura versão nova ao abrir e a cada 12 horas.")),
+      h("button", { type: "button", class: "wl-btn", onclick: checkUpdate, ...(upd.checking ? { disabled: "" } : {}) }, upd.checking ? "Procurando…" : "Procurar atualizações"));
   }
 
   function refreshUpdateUi() {
     renderUpdateBody();
+    renderSettingsItem();
     if (updateRowEl && updateRowEl.isConnected) {
       const next = updateRow();
       updateRowEl.replaceWith(next);
@@ -1193,6 +1373,170 @@
     }
   }
 
+  // ------------------------- item do WhatsApp Lite nas Configurações
+  // O painel de Configurações do WhatsApp (engrenagem da barra) é uma lista do
+  // WhatsApp (React): cada item é um <button role="option"> com data-testid
+  // "li-<nome>" ("li-help" é Ajuda, "li-logout" é Desconectar), dentro dele
+  // ícone, título e subtítulo. Com Ajuda e Desconectar na tela, entra entre os
+  // dois o item do WhatsApp Lite: versão nova, progresso ou "Atualizado".
+  // Busca nas configurações esconde Ajuda ou Desconectar: o item sai junto.
+  // Se o WhatsApp mudar a lista, o item não aparece; nada mais muda.
+  const SET_ITEM_SEL = '[data-testid^="li-"], [data-testid^="settings-drawer-item"], [role="option"]';
+  // Itens de onde copiar o visual, na ordem: todos têm título e subtítulo.
+  const SET_REFS = ["li-help", "li-keyboard-shortcuts", "li-chats", "li-account", "li-notifications"];
+  // Eventos que não podem chegar à lista do WhatsApp (ela trata Enter, setas,
+  // foco e passar o mouse como seleção dos itens dela).
+  const SET_STOP = ["click", "mousedown", "mouseup", "pointerdown", "pointerup", "mouseover", "mouseout", "keydown", "keyup", "keypress", "focusin", "focusout", "contextmenu"];
+  let setItem = null;
+
+  /** Sobe do item até o maior bloco que não contém outro item da lista. */
+  function settingsUnit(el) {
+    let unit = el;
+    while (unit.parentElement && [...unit.parentElement.querySelectorAll(SET_ITEM_SEL)].filter((x) => !x.closest("[data-wl-settings]")).length <= 1
+      && !unit.parentElement.matches(SET_ITEM_SEL)) unit = unit.parentElement;
+    // Subiu até a raiz: a estrutura não é a esperada.
+    return unit.parentElement && unit !== document.body ? unit : null;
+  }
+
+  function ensureSettingsItem() {
+    const help = document.querySelector('[data-testid="li-help"]');
+    const logout = document.querySelector('[data-testid="li-logout"]');
+    // Já no lugar (logo depois do bloco da Ajuda): nada a refazer neste quadro.
+    const before = setItem && setItem.el.isConnected && setItem.el.previousElementSibling;
+    if (help && logout && before && before.contains(help) && !before.contains(logout)) return;
+    const unit = help && logout && !help.closest("[data-wl-settings]") ? settingsUnit(help) : null;
+    if (!unit || unit.contains(logout)) {
+      if (setItem) { setItem.el.remove(); setItem = null; }
+      return;
+    }
+    if (setItem && setItem.el.isConnected && unit.nextElementSibling === setItem.el) return;
+    if (setItem) setItem.el.remove();
+    setItem = buildSettingsItem(unit) || fallbackSettingsItem();
+    const el = setItem.el;
+    el.setAttribute("data-wl-settings", "");
+    for (const type of SET_STOP) {
+      el.addEventListener(type, (e) => {
+        e.stopPropagation();
+        if (type === "click") { e.preventDefault(); chooseSettingsItem(); }
+        else if (type === "keydown" && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); chooseSettingsItem(); }
+      });
+    }
+    unit.after(el);
+    renderSettingsItem();
+  }
+
+  /** Bloco com um texto só: o elemento mais externo cujo texto é só aquele. */
+  function textBlock(node, root) {
+    let el = node.parentElement;
+    while (el.parentElement && el !== root && el.parentElement !== root && el.parentElement.textContent.trim() === node.nodeValue.trim()) el = el.parentElement;
+    return el;
+  }
+
+  /** Copia o visual de um item nativo com título e subtítulo; null se não der. */
+  function buildSettingsItem(unit) {
+    const ref = SET_REFS.map((id) => document.querySelector('[data-testid="' + id + '"]')).find(Boolean);
+    if (!ref) return null;
+    const refUnit = ref.getAttribute("data-testid") === "li-help" ? unit : settingsUnit(ref);
+    if (!refUnit) return null;
+    const el = refUnit.cloneNode(true);
+    // Sem identidade nem estado do original (cloneNode já não leva ouvintes
+    // nem as propriedades internas do React).
+    for (const x of [el, ...el.querySelectorAll("*")]) {
+      for (const attr of ["id", "data-testid", "data-tab", "aria-label", "aria-labelledby", "aria-describedby", "aria-selected", "aria-current",
+        "aria-disabled", "title", "disabled", "role", "tabindex", "data-icon"]) x.removeAttribute(attr);
+    }
+    // O ícone sai antes de procurar os textos: os ícones do WhatsApp têm
+    // <title> dentro do <svg>, e esse texto não é o título do item.
+    const native = el.querySelector("svg");
+    let svg = null;
+    if (native) {
+      svg = icon(ICONS.download);
+      for (const attr of ["width", "height"]) if (native.getAttribute(attr)) svg.setAttribute(attr, native.getAttribute(attr));
+      svg.setAttribute("class", ((native.getAttribute("class") || "") + " wl-set-icon").trim());
+      native.replaceWith(svg);
+    }
+    const blocks = [];
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const t = walker.currentNode;
+      if (!t.nodeValue.trim() || t.parentElement.closest("svg")) continue;
+      const block = textBlock(t, el);
+      if (!blocks.includes(block)) blocks.push(block);
+    }
+    if (blocks.length < 2) return null;
+    for (const extra of blocks.slice(2)) extra.remove();
+    const button = el.matches("button") ? el : el.querySelector("button") || el;
+    if (button.tagName === "BUTTON") button.setAttribute("type", "button");
+    else button.setAttribute("role", "button");
+    button.setAttribute("tabindex", "0");
+    return { el, button, title: blocks[0], sub: blocks[1], svg };
+  }
+
+  /** O item desenhado aqui, com as cores do tema, quando a cópia não serve. */
+  function fallbackSettingsItem() {
+    const svg = icon(ICONS.download);
+    svg.setAttribute("class", "wl-set-icon");
+    const title = h("span", { class: "wl-set-title" });
+    const sub = h("span", { class: "wl-set-sub" });
+    const el = h("button", { type: "button", tabindex: "0", class: "wl-set-item" }, svg, h("span", { class: "wl-set-text" }, title, sub));
+    return { el, button: el, title, sub, svg };
+  }
+
+  /** Troca o texto de um bloco mantendo os elementos (e o estilo) dele. */
+  function setBlockText(block, text) {
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    if (!nodes.length) return void block.append(text);
+    nodes[0].nodeValue = text;
+    for (const n of nodes.slice(1)) n.nodeValue = "";
+  }
+
+  /** Título, subtítulo e ícone conforme o estado da atualização. */
+  function settingsItemState() {
+    const v = upd.version;
+    if (upd.state === "available") return { kind: "new", icon: ICONS.download, title: "Atualizar o WhatsApp Lite",
+      sub: "Versão " + v + " disponível (você está na " + appVersion + ")" };
+    if (upd.state === "failed") return { kind: "new", icon: ICONS.download, title: "Atualizar o WhatsApp Lite",
+      sub: "A atualização não terminou. Clique para tentar de novo." };
+    if (upd.state === "waitingCall") return { kind: "busy", icon: ICONS.download, title: "Atualizando o WhatsApp Lite",
+      sub: "Versão " + v + ": começa quando a chamada terminar" };
+    if (upd.state === "progress") return { kind: "busy", icon: ICONS.download, title: "Atualizando o WhatsApp Lite",
+      sub: "Baixando a versão " + v + (upd.percent != null ? ": " + upd.percent + "%" : "…") };
+    if (upd.state === "installing") return { kind: "busy", icon: ICONS.download, title: "Atualizando o WhatsApp Lite",
+      sub: "Instalando a versão " + v + "; o app vai reiniciar" };
+    const title = "WhatsApp Lite " + appVersion;
+    if (upd.checking) return { kind: "check", icon: ICONS.sync, title, sub: "Procurando atualizações…" };
+    if (upd.checked) return { kind: "ok", icon: ICONS.check, title, sub: "Atualizado" };
+    if (upd.checkFailed) return { kind: "check", icon: ICONS.sync, title, sub: "Não deu para procurar agora. Clique para tentar de novo." };
+    return { kind: "check", icon: ICONS.sync, title, sub: "Clique para procurar atualizações" };
+  }
+
+  function renderSettingsItem() {
+    if (!setItem || !setItem.el.isConnected) return;
+    const st = settingsItemState();
+    if (setItem.kind !== st.kind && setItem.svg) {
+      for (const p of [...setItem.svg.querySelectorAll("path")]) p.remove();
+      for (const d of st.icon) {
+        const p = document.createElementNS(SVG_NS, "path");
+        p.setAttribute("d", d);
+        setItem.svg.appendChild(p);
+      }
+    }
+    setItem.kind = st.kind;
+    setBlockText(setItem.title, st.title);
+    setBlockText(setItem.sub, st.sub);
+    setItem.el.classList.toggle("wl-set-new", st.kind === "new");
+    setItem.button.setAttribute("aria-label", st.title + ". " + st.sub);
+    setItem.button.toggleAttribute("aria-busy", st.kind === "busy" || upd.checking);
+  }
+
+  function chooseSettingsItem() {
+    if (upd.state === "available" || upd.state === "failed") startUpdate();
+    else if (updating()) { if (!(updateBody && updateBody.isConnected)) openUpdateDialog(); }
+    else checkUpdate();
+  }
+
   // Um observador só, agrupado por quadro: repõe os botões e a marca do painel
   // quando o WhatsApp redesenha essas partes.
   let scheduled = false;
@@ -1202,6 +1546,7 @@
     ensureAccounts();
     ensureBack();
     injectSyncItem();
+    ensureSettingsItem();
     markPane();
     syncRail();
     ensureResizer();
@@ -1214,7 +1559,7 @@
     // estar velho (preferências mudadas, outras contas).
     send("ready");
     new MutationObserver(() => {
-      if (!linkedSent) checkLinked();
+      checkLoginSoon();
       if (!scheduled) { scheduled = true; requestAnimationFrame(tick); }
     }).observe(document.body, { childList: true, subtree: true });
   }

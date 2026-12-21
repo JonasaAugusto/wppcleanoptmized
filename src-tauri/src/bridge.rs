@@ -84,7 +84,8 @@ unsafe fn register(
 /// "sync" só recarrega a própria conta e remover uma conta pede confirmação
 /// numa caixa do Windows, fora da página. "accountBack" só apaga sem perguntar
 /// a conta da própria janela (nunca um id vindo da página), e só se ela for
-/// extra e nunca tiver sido vinculada; "accountLinked" só tira essa marca.
+/// extra e nunca tiver sido vinculada; "accountLinked" só tira essa marca e
+/// "accountUnlinked" só apaga a foto gravada da conta da própria janela.
 fn handle_message(app: &AppHandle, label: &str, json: &str) {
     if json.len() > settings::MAX_MESSAGE_LEN {
         return;
@@ -131,6 +132,8 @@ fn handle_message(app: &AppHandle, label: &str, json: &str) {
             }
         }
         "accountLinked" => accounts::mark_linked(app, label),
+        // Conta no QR code: só a foto gravada da própria janela sai.
+        "accountUnlinked" => accounts::mark_unlinked(app, label),
         // Clique numa notificação: traz a conta que a mostrou.
         "focus" => {
             if let Some(own) = accounts::id_for_label(label) {

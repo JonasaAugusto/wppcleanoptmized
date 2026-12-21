@@ -449,3 +449,28 @@ fn toggle_autostart(app: &AppHandle, item: &CheckMenuItem<Wry>) {
     // A marca do menu reflete o que ficou de fato no registro.
     let _ = item.set_checked(manager.is_enabled().unwrap_or(false));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::UI_SCRIPT;
+
+    /// O script embutido mantém as correções da 1.3.2 que não dão erro
+    /// quando somem. Os testes de comportamento da página rodam fora do
+    /// cargo (jsdom); aqui fica a trava de que o texto certo foi embutido.
+    #[test]
+    fn script_da_pagina_mantem_as_correcoes() {
+        // Tema: o WhatsApp usa rgba(var(--X-RGB), a), como no brilho da tela
+        // de carregamento (WAWebLoadingScreen); sem o par, dois blocos cinza.
+        assert!(UI_SCRIPT.contains("${v}-RGB: ${rgbOf(hex)}"));
+        assert!(UI_SCRIPT.contains("${v}-rgb: ${rgbOf(hex)}"));
+        assert!(UI_SCRIPT.contains("--startup-icon"));
+        // Sincronizar: o rótulo nunca é o <title> do ícone.
+        assert!(UI_SCRIPT.contains("collect('svg, [aria-hidden=\"true\"], style, script')"));
+        // Item do WhatsApp Lite nas Configurações do WhatsApp.
+        assert!(UI_SCRIPT.contains("[data-testid=\"li-help\"]"));
+        assert!(UI_SCRIPT.contains("[data-testid=\"li-logout\"]"));
+        // Conta no QR code avisa o host (a foto gravada sai da barra).
+        assert!(UI_SCRIPT.contains("\"accountUnlinked\""));
+        assert!(!UI_SCRIPT.contains("innerHTML ="));
+    }
+}

@@ -20,8 +20,14 @@
 //! página. A exceção é o "Voltar" da tela do QR code de uma conta que acabou
 //! de ser adicionada e nunca foi vinculada: ela sai sem perguntar, porque não
 //! há sessão nenhuma a perder (veja `go_back`).
+//!
+//! O mesmo número pode acabar vinculado em duas contas (o QR code da conta
+//! nova lido com o celular da conta que já estava aberta). As duas janelas
+//! mostram então a mesma foto e as mesmas não lidas. A foto de perfil
+//! informada nesta execução identifica isso (`Session`): a cópia some da
+//! barra, não conta duas vezes nas não lidas e o host oferece removê-la.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,6 +69,12 @@ pub struct Account {
     /// lido). Só uma conta assim sai pelo "Voltar" sem confirmação. Contas
     /// gravadas antes da 1.3.1 não têm o campo e ficam `false`.
     pub fresh: bool,
+    /// Já apareceu logada neste computador (lista de conversas ou foto de
+    /// perfil). Fica gravado mesmo depois de a conta cair no QR code, quando a
+    /// foto é apagada. Contas gravadas antes da 1.3.2 não têm o campo: sem
+    /// foto e sem esta marca não há como saber se foram vinculadas, então
+    /// também não são apagadas sem confirmação (só `fresh` é).
+    pub linked: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -142,6 +154,37 @@ pub fn is_photo_url(value: &str) -> bool {
         })
 }
 
+/// Identidade de uma foto de perfil: host e caminho, sem a query. A query
+/// (`oh`, `oe`...) é a assinatura do CDN e muda de uma sessão para outra; o
+/// caminho é o arquivo da foto. Duas contas logadas com a mesma chave são o
+/// mesmo WhatsApp aberto duas vezes neste computador.
+pub fn photo_key(value: &str) -> Option<String> {
+    if !is_photo_url(value) {
+        return None;
+    }
+    let url = url::Url::parse(value).ok()?;
+    Some(format!("{}{}", url.host_str()?, url.path()))
+}
+
+/// O que as páginas informaram nesta execução (não é gravado): a foto de
+/// perfil de quem está logado e quem está parado no QR code.
+#[derive(Default, Debug, Clone)]
+pub struct Session {
+    /// Conta -> `photo_key` da foto que a página dela mostra agora.
+    pub live: HashMap<String, String>,
+    /// Contas cuja página está no QR code (sem login).
+    pub offline: HashSet<String>,
+    /// Cópias (mesmo WhatsApp de outra conta) cuja remoção já foi oferecida.
+    pub offered: HashSet<String>,
+}
+
+impl Session {
+    /// Foto da conta logada agora; conta no QR code não tem.
+    fn key(&self, id: &str) -> Option<&String> {
+        self.live.get(id).filter(|_| !self.offline.contains(id))
+    }
+}
+
 impl Accounts {
     /// Principal primeiro e uma vez só, extras válidas e sem repetição.
     pub fn sanitized(mut self) -> Self {
@@ -153,12 +196,16 @@ impl Accounts {
             }
             // Conta que já mostrou a foto de perfil foi vinculada.
             if !account.photo.is_empty() {
+                account.linked = true;
+            }
+            if account.linked {
                 account.fresh = false;
             }
             if account.id == MAIN_ID {
                 if !main_seen {
                     main_seen = true;
                     list[0].photo = account.photo;
+                    list[0].linked = account.linked;
                 }
             } else if is_extra_id(&account.id) && !list.iter().any(|a| a.id == account.id) {
                 list.push(account);
@@ -203,41 +250,99 @@ impl Accounts {
             .map(|a| a.id.as_str())
     }
 
-    /// Para onde o "Voltar" da conta `own` leva: a conta de onde se veio, se
-    /// ainda existir e já estiver vinculada; senão a principal. A principal
-    /// não tem "Voltar" (`None`), nem uma conta que não está na lista.
-    pub fn back_target(&self, own: &str, previous: Option<&str>) -> Option<String> {
-        if own == MAIN_ID || !self.contains(own) {
+    /// Para onde o "Voltar" da tela do QR code da conta `own` leva. Destino
+    /// útil é outra conta que não seja nova e que não esteja ela mesma no QR
+    /// code agora. Primeiro a conta de onde se veio; depois a principal;
+    /// depois a extra mais recente, de preferência uma que mostrou foto
+    /// (logada). Uma extra sem destino útil volta mesmo assim para a
+    /// principal: a conta nova precisa de saída. A principal só tem "Voltar"
+    /// com um destino útil (principal deslogada com outra conta vinculada); o
+    /// "Voltar" dela nunca apaga nada. Conta fora da lista: `None`.
+    pub fn back_target(
+        &self,
+        own: &str,
+        previous: Option<&str>,
+        session: &Session,
+    ) -> Option<String> {
+        if !self.contains(own) {
             return None;
         }
-        let came_from =
-            previous.filter(|p| *p != own && self.list.iter().any(|a| a.id == *p && !a.fresh));
-        Some(came_from.unwrap_or(MAIN_ID).to_string())
+        let usable = |id: &str| {
+            id != own
+                && !session.offline.contains(id)
+                && self.list.iter().any(|a| a.id == id && !a.fresh)
+        };
+        if let Some(came_from) = previous.filter(|p| usable(p)) {
+            return Some(came_from.to_string());
+        }
+        if usable(MAIN_ID) {
+            return Some(MAIN_ID.to_string());
+        }
+        let extras = || {
+            self.list
+                .iter()
+                .rev()
+                .filter(|a| a.id != MAIN_ID && usable(&a.id))
+        };
+        let extra = extras()
+            .find(|a| !a.photo.is_empty() || session.live.contains_key(&a.id))
+            .or_else(|| extras().next())
+            .map(|a| a.id.clone());
+        extra.or_else(|| (own != MAIN_ID).then(|| MAIN_ID.to_string()))
+    }
+
+    /// Pares (cópia, original) de contas logadas no mesmo WhatsApp, pela foto
+    /// informada nesta execução. A original é a que veio antes na lista (a
+    /// principal sempre fica). Foto gravada de uma conta que caiu no QR code
+    /// não entra: só a página logada informa foto.
+    pub fn duplicates(&self, session: &Session) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (i, account) in self.list.iter().enumerate() {
+            let Some(own) = session.key(&account.id) else {
+                continue;
+            };
+            if let Some(original) = self.list[..i]
+                .iter()
+                .find(|other| session.key(&other.id) == Some(own))
+            {
+                out.push((account.id.clone(), original.id.clone()));
+            }
+        }
+        out
     }
 
     /// O que a página de uma conta recebe para desenhar as fotos na barra e,
     /// na tela do QR code, o "Voltar" (`back`: a conta para onde ele leva).
+    /// Conta no QR code vai sem foto; `same`: é o mesmo WhatsApp desta janela
+    /// (a barra não a mostra como se fosse outra conta).
     pub fn for_page(
         &self,
         own: &str,
         unread: &HashMap<String, u32>,
         previous: Option<&str>,
+        session: &Session,
     ) -> serde_json::Value {
+        let own_key = session.key(own);
+        let same = |id: &str| id != own && own_key.is_some() && session.key(id) == own_key;
         let list: Vec<_> = self
             .list
             .iter()
             .enumerate()
             .map(|(i, a)| {
+                let offline = session.offline.contains(&a.id);
                 json!({
                     "id": a.id,
                     "n": i + 1,
-                    "photo": a.photo,
+                    "photo": if offline { "" } else { a.photo.as_str() },
                     "fresh": a.fresh,
+                    "linked": a.linked,
+                    "offline": offline,
+                    "same": same(&a.id),
                     "unread": unread.get(&a.id).copied().unwrap_or(0),
                 })
             })
             .collect();
-        let back = self.back_target(own, previous);
+        let back = self.back_target(own, previous, session);
         json!({ "wl": "accounts", "self": own, "list": list, "back": back })
     }
 }
@@ -254,6 +359,7 @@ pub struct State {
     presenting: AtomicBool,
     /// Conta que estava na frente antes da atual: destino do "Voltar".
     previous: Mutex<Option<String>>,
+    session: Mutex<Session>,
 }
 
 impl State {
@@ -266,6 +372,7 @@ impl State {
             creating: Mutex::default(),
             presenting: AtomicBool::new(false),
             previous: Mutex::default(),
+            session: Mutex::default(),
         }
     }
 
@@ -313,12 +420,56 @@ impl State {
         }
     }
 
-    /// Não lidas somando todas as contas (bandeja e barra de tarefas).
+    /// Não lidas somando todas as contas (bandeja e barra de tarefas). O
+    /// mesmo WhatsApp aberto em duas contas conta uma vez só.
     pub fn total_unread(&self) -> u32 {
+        let copies: HashSet<String> = self
+            .get()
+            .duplicates(&self.session())
+            .into_iter()
+            .map(|(copy, _)| copy)
+            .collect();
         self.unread
             .lock()
-            .map(|u| u.values().fold(0u32, |sum, n| sum.saturating_add(*n)))
+            .map(|u| {
+                u.iter()
+                    .filter(|(id, _)| !copies.contains(*id))
+                    .fold(0u32, |sum, (_, n)| sum.saturating_add(*n))
+            })
             .unwrap_or(0)
+    }
+
+    pub fn session(&self) -> Session {
+        self.session.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Altera o estado desta execução. Verdadeiro se algo mudou.
+    fn change_session(&self, change: impl FnOnce(&mut Session) -> bool) -> bool {
+        self.session
+            .lock()
+            .map(|mut s| change(&mut s))
+            .unwrap_or(false)
+    }
+
+    /// A página da conta está logada e mostra esta foto.
+    fn set_live(&self, id: &str, key: String) -> bool {
+        self.change_session(|s| {
+            let online = s.offline.remove(id);
+            s.live.insert(id.to_string(), key.clone()) != Some(key) || online
+        })
+    }
+
+    /// A página da conta está logada (ainda sem foto, talvez).
+    fn set_online(&self, id: &str) -> bool {
+        self.change_session(|s| s.offline.remove(id))
+    }
+
+    /// A página da conta caiu no QR code: a foto dela deixa de valer.
+    fn set_offline(&self, id: &str) -> bool {
+        self.change_session(|s| {
+            let gone = s.live.remove(id).is_some();
+            s.offline.insert(id.to_string()) || gone
+        })
     }
 
     pub fn presenting(&self) -> bool {
@@ -359,10 +510,15 @@ impl State {
         discarded
     }
 
+    fn back_target(&self, own: &str) -> Option<String> {
+        self.get()
+            .back_target(own, self.previous().as_deref(), &self.session())
+    }
+
     fn page_message(&self, own: &str) -> serde_json::Value {
         let unread = self.unread.lock().map(|u| u.clone()).unwrap_or_default();
         self.get()
-            .for_page(own, &unread, self.previous().as_deref())
+            .for_page(own, &unread, self.previous().as_deref(), &self.session())
     }
 }
 
@@ -501,8 +657,8 @@ pub fn add(app: &AppHandle) {
         state.update(|a| {
             a.list.push(Account {
                 id: id.clone(),
-                photo: String::new(),
                 fresh: true,
+                ..Account::default()
             })
         });
         id
@@ -514,13 +670,14 @@ pub fn add(app: &AppHandle) {
 /// um id vindo da página). Leva de volta à conta anterior. Se `own` foi
 /// adicionada e nunca vinculada, ela sai: janela fechada, fora da lista e o
 /// perfil apagado em seguida (ou na próxima abertura, se o WebView2 ainda o
-/// prender). A principal e contas já vinculadas nunca são apagadas aqui.
+/// prender). A principal, contas já vinculadas e contas de antes da 1.3.1
+/// sem marca nenhuma nunca são apagadas aqui: só ficam para trás.
 pub fn go_back(app: &AppHandle, own: &str) {
     if app.state::<lock::LockState>().is_locked() {
         return;
     }
     let state = app.state::<State>();
-    let Some(target) = state.get().back_target(own, state.previous().as_deref()) else {
+    let Some(target) = state.back_target(own) else {
         return;
     };
     if state.active() == own {
@@ -549,14 +706,41 @@ pub fn mark_linked(app: &AppHandle, label: &str) {
     let Some(id) = id_for_label(label) else {
         return;
     };
-    let mut changed = false;
-    app.state::<State>().update(|a| {
-        if let Some(account) = a.list.iter_mut().find(|a| a.id == id && a.fresh) {
+    let state = app.state::<State>();
+    let mut changed = state.set_online(id);
+    state.update(|a| {
+        if let Some(account) = a.list.iter_mut().find(|a| a.id == id && !a.linked) {
+            account.linked = true;
             account.fresh = false;
             changed = true;
         }
     });
     if changed {
+        broadcast(app);
+    }
+}
+
+/// A página da conta está no QR code (sem login): a foto gravada é de uma
+/// sessão que não existe mais e sai, nesta janela e na barra das outras. A
+/// marca de vinculada fica, e a conta continua na lista.
+pub fn mark_unlinked(app: &AppHandle, label: &str) {
+    let Some(id) = id_for_label(label) else {
+        return;
+    };
+    let state = app.state::<State>();
+    let mut changed = state.set_offline(id);
+    state.update(|a| {
+        if let Some(account) = a
+            .list
+            .iter_mut()
+            .find(|a| a.id == id && !a.photo.is_empty())
+        {
+            account.photo.clear();
+            changed = true;
+        }
+    });
+    if changed {
+        crate::refresh_unread(app);
         broadcast(app);
     }
 }
@@ -580,12 +764,60 @@ pub fn remove(app: &AppHandle, id: &str) {
     if !message_box(&question, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) {
         return;
     }
+    remove_now(app, id, MAIN_ID);
+}
+
+/// Remove a conta já confirmada; se ela estava na frente, `instead` entra.
+fn remove_now(app: &AppHandle, id: &str, instead: &str) {
+    let state = app.state::<State>();
     if state.active() == id {
-        switch_to(app, MAIN_ID);
+        switch_to(app, instead);
     }
     forget(app, id);
     state.update(|a| a.pending_removal.push(id.to_string()));
     delete_pending_profiles(app);
+}
+
+/// Oferece remover cada conta que é cópia de outra (o mesmo número vinculado
+/// duas vezes), uma vez por execução, numa caixa do Windows. Nunca a
+/// principal: a cópia é sempre a que entrou depois.
+fn offer_duplicate_removal(app: &AppHandle) {
+    let state = app.state::<State>();
+    if app.state::<lock::LockState>().is_locked() {
+        return;
+    }
+    let accounts = state.get();
+    for (copy, original) in accounts.duplicates(&state.session()) {
+        if !is_extra_id(&copy) || !state.change_session(|s| s.offered.insert(copy.clone())) {
+            continue;
+        }
+        let (Some(n), Some(m)) = (accounts.number(&copy), accounts.number(&original)) else {
+            continue;
+        };
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let question = format!(
+                "A Conta {n} é o mesmo WhatsApp da Conta {m}: o mesmo número foi \
+                 conectado duas vezes neste computador, e as duas sessões ficam \
+                 abertas (mesma foto, mensagens e notificações em dobro).\n\n\
+                 Remover a Conta {n} deste computador? A Conta {m} continua como está.\n\n\
+                 Depois, no celular, em Dispositivos conectados, desconecte o \
+                 aparelho que sobrar."
+            );
+            if !message_box(&question, MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2) {
+                return;
+            }
+            let state = app.state::<State>();
+            // Confere de novo: a caixa pode ter ficado aberta enquanto algo mudou.
+            let still = state
+                .get()
+                .duplicates(&state.session())
+                .contains(&(copy.clone(), original.clone()));
+            if still && !app.state::<lock::LockState>().is_locked() {
+                remove_now(&app, &copy, &original);
+            }
+        });
+    }
 }
 
 /// Fecha a janela e tira a conta da lista (o perfil fica para depois).
@@ -596,6 +828,11 @@ fn forget(app: &AppHandle, id: &str) {
     let state = app.state::<State>();
     state.update(|a| a.list.retain(|account| account.id != id));
     state.forget_unread(id);
+    state.change_session(|s| {
+        s.live.remove(id);
+        s.offline.remove(id);
+        true
+    });
     crate::refresh_unread(app);
     broadcast(app);
 }
@@ -625,24 +862,36 @@ fn delete_pending_profiles(app: &AppHandle) {
     });
 }
 
-/// A página da conta mostrou a foto de perfil.
+/// A página da conta mostrou a foto de perfil (só a página logada mostra).
+/// A foto vai para a conta da janela que a informou, nunca para um id vindo
+/// da página.
 pub fn set_photo(app: &AppHandle, label: &str, photo: &str) {
     let Some(id) = id_for_label(label) else {
         return;
     };
-    if !is_photo_url(photo) {
+    let Some(key) = photo_key(photo) else {
+        return;
+    };
+    let state = app.state::<State>();
+    if !state.get().contains(id) {
         return;
     }
-    let mut changed = false;
-    app.state::<State>().update(|a| {
+    let live_changed = state.set_live(id, key);
+    let mut changed = live_changed;
+    state.update(|a| {
         if let Some(account) = a.list.iter_mut().find(|account| account.id == id) {
-            changed = account.photo != photo || account.fresh;
+            changed |= account.photo != photo || account.fresh || !account.linked;
             account.photo = photo.to_string();
             account.fresh = false;
+            account.linked = true;
         }
     });
     if changed {
+        crate::refresh_unread(app);
         broadcast(app);
+    }
+    if live_changed {
+        offer_duplicate_removal(app);
     }
 }
 
@@ -802,6 +1051,7 @@ mod tests {
                     id: MAIN_ID.into(),
                     photo: "https://pps.whatsapp.net/p.jpg".into(),
                     fresh: true,
+                    ..Account::default()
                 },
                 extra(A),
                 extra("invalida"),
@@ -809,6 +1059,7 @@ mod tests {
                     id: B.into(),
                     photo: "javascript:alert(1)".into(),
                     fresh: true,
+                    ..Account::default()
                 },
                 extra(MAIN_ID),
             ],
@@ -821,8 +1072,11 @@ mod tests {
         assert_eq!(accounts.list[0].photo, "https://pps.whatsapp.net/p.jpg");
         // A principal nunca é "nova", mesmo que o arquivo diga o contrário.
         assert!(!accounts.list[0].fresh);
+        // Mostrou foto: foi vinculada.
+        assert!(accounts.list[0].linked);
         assert!(accounts.list[2].photo.is_empty());
         assert!(accounts.list[2].fresh);
+        assert!(!accounts.list[2].linked);
         assert_eq!(accounts.active, MAIN_ID);
         // Conta ainda na lista não pode ter o perfil apagado.
         assert_eq!(accounts.pending_removal, ["c".repeat(32)]);
@@ -838,7 +1092,8 @@ mod tests {
             pending_removal: Vec::new(),
         };
         let unread = HashMap::from([(A.to_string(), 4)]);
-        let page = accounts.for_page(MAIN_ID, &unread, None);
+        let none = Session::default();
+        let page = accounts.for_page(MAIN_ID, &unread, None, &none);
         assert_eq!(page["wl"], "accounts");
         assert_eq!(page["self"], MAIN_ID);
         assert_eq!(page["list"][0]["unread"], 0);
@@ -847,9 +1102,11 @@ mod tests {
         assert_eq!(page["list"][1]["n"], 2);
         assert_eq!(page["list"][1]["unread"], 4);
         assert_eq!(page["list"][1]["fresh"], true);
-        // A principal não tem "Voltar"; a conta nova volta para a principal.
+        assert_eq!(page["list"][1]["same"], false);
+        // A principal só com uma conta nova (também no QR code) não tem para
+        // onde voltar; a conta nova volta para a principal.
         assert!(page["back"].is_null());
-        assert_eq!(accounts.for_page(A, &unread, None)["back"], MAIN_ID);
+        assert_eq!(accounts.for_page(A, &unread, None, &none)["back"], MAIN_ID);
     }
 
     #[test]
@@ -930,29 +1187,44 @@ mod tests {
             active: B.into(),
             pending_removal: Vec::new(),
         };
-        assert_eq!(accounts.back_target(B, Some(A)).as_deref(), Some(A));
+        let none = Session::default();
+        assert_eq!(accounts.back_target(B, Some(A), &none).as_deref(), Some(A));
         assert_eq!(
-            accounts.back_target(B, Some(MAIN_ID)).as_deref(),
+            accounts.back_target(B, Some(MAIN_ID), &none).as_deref(),
             Some(MAIN_ID)
         );
         // Sem origem, origem sumida ou a própria: a principal.
-        assert_eq!(accounts.back_target(B, None).as_deref(), Some(MAIN_ID));
+        assert_eq!(
+            accounts.back_target(B, None, &none).as_deref(),
+            Some(MAIN_ID)
+        );
         let gone = "c".repeat(32);
         assert_eq!(
-            accounts.back_target(B, Some(&gone)).as_deref(),
+            accounts.back_target(B, Some(&gone), &none).as_deref(),
             Some(MAIN_ID)
         );
-        assert_eq!(accounts.back_target(B, Some(B)).as_deref(), Some(MAIN_ID));
+        assert_eq!(
+            accounts.back_target(B, Some(B), &none).as_deref(),
+            Some(MAIN_ID)
+        );
         // Conta vinculada que caiu no QR code volta para a conta de onde veio.
         assert_eq!(
-            accounts.back_target(A, Some(MAIN_ID)).as_deref(),
+            accounts.back_target(A, Some(MAIN_ID), &none).as_deref(),
             Some(MAIN_ID)
         );
-        assert_eq!(accounts.back_target(A, Some(B)).as_deref(), Some(MAIN_ID));
-        // Principal e conta fora da lista: sem "Voltar".
-        assert_eq!(accounts.back_target(MAIN_ID, Some(A)), None);
-        assert_eq!(accounts.back_target(&gone, Some(A)), None);
-        assert_eq!(Accounts::default().back_target(MAIN_ID, None), None);
+        assert_eq!(
+            accounts.back_target(A, Some(B), &none).as_deref(),
+            Some(MAIN_ID)
+        );
+        // Principal deslogada com outra conta vinculada: volta para ela
+        // (veja principal_deslogada_volta_para_a_extra_vinculada).
+        assert_eq!(
+            accounts.back_target(MAIN_ID, Some(A), &none).as_deref(),
+            Some(A)
+        );
+        // Conta fora da lista e principal sozinha: sem "Voltar".
+        assert_eq!(accounts.back_target(&gone, Some(A), &none), None);
+        assert_eq!(Accounts::default().back_target(MAIN_ID, None, &none), None);
 
         let state = State::load(None);
         state.update(|a| a.list.push(extra(A)));
@@ -961,6 +1233,254 @@ mod tests {
         assert_eq!(state.previous().as_deref(), Some(MAIN_ID));
         state.set_active(MAIN_ID);
         assert_eq!(state.previous().as_deref(), Some(A));
+    }
+
+    #[test]
+    fn principal_deslogada_volta_para_a_extra_vinculada() {
+        let photo = "https://pps.whatsapp.net/v/a.jpg";
+        let with_photo = |id: &str| Account {
+            photo: photo.into(),
+            ..extra(id)
+        };
+        let accounts = Accounts {
+            list: vec![extra(MAIN_ID), with_photo(A), extra(B)],
+            active: MAIN_ID.into(),
+            pending_removal: Vec::new(),
+        }
+        .sanitized();
+        let none = Session::default();
+        // De onde se veio, se vinculada; senão a extra com foto mais recente.
+        assert_eq!(
+            accounts.back_target(MAIN_ID, Some(B), &none).as_deref(),
+            Some(B)
+        );
+        assert_eq!(
+            accounts.back_target(MAIN_ID, None, &none).as_deref(),
+            Some(A)
+        );
+        assert_eq!(
+            accounts
+                .back_target(MAIN_ID, Some(MAIN_ID), &none)
+                .as_deref(),
+            Some(A)
+        );
+        // Só uma extra antiga sem foto: ainda é saída para a principal.
+        let old = Accounts {
+            list: vec![extra(MAIN_ID), extra(B)],
+            ..accounts.clone()
+        };
+        assert_eq!(old.back_target(MAIN_ID, None, &none).as_deref(), Some(B));
+        // Só uma conta nova esperando o QR code: a principal fica sem "Voltar".
+        let only_new = Accounts {
+            list: vec![extra(MAIN_ID), fresh(B)],
+            ..accounts.clone()
+        };
+        assert_eq!(only_new.back_target(MAIN_ID, Some(B), &none), None);
+        // O "Voltar" da principal nunca apaga nada.
+        assert!(!accounts.can_discard(MAIN_ID));
+        let message = accounts.for_page(MAIN_ID, &HashMap::new(), None, &none);
+        assert_eq!(message["back"], A);
+    }
+
+    #[test]
+    fn voltar_nao_leva_a_outra_conta_no_qr_code() {
+        let accounts = Accounts {
+            list: vec![extra(MAIN_ID), extra(A), extra(B), fresh(&"c".repeat(32))],
+            ..Accounts::default()
+        };
+        let c = "c".repeat(32);
+        let mut session = Session::default();
+        session.offline.insert(A.into());
+        // A conta de onde se veio também caiu no QR code: vai para a principal.
+        assert_eq!(
+            accounts.back_target(&c, Some(A), &session).as_deref(),
+            Some(MAIN_ID)
+        );
+        // Principal também no QR code: a extra logada.
+        session.offline.insert(MAIN_ID.into());
+        assert_eq!(
+            accounts.back_target(&c, Some(A), &session).as_deref(),
+            Some(B)
+        );
+        assert_eq!(
+            accounts.back_target(MAIN_ID, Some(A), &session).as_deref(),
+            Some(B)
+        );
+        // Todas no QR code: a conta nova ainda tem saída (a principal); a
+        // principal não tem para onde ir.
+        session.offline.insert(B.into());
+        assert_eq!(
+            accounts.back_target(&c, None, &session).as_deref(),
+            Some(MAIN_ID)
+        );
+        assert_eq!(accounts.back_target(MAIN_ID, None, &session), None);
+        assert_eq!(
+            accounts.back_target(A, None, &session).as_deref(),
+            Some(MAIN_ID)
+        );
+    }
+
+    const J1: &str = "https://pps.whatsapp.net/v/t61.24694-24/111_n.jpg?ccb=11-4&oh=01_A&oe=68";
+    const J2: &str = "https://pps.whatsapp.net/v/t61.24694-24/111_n.jpg?ccb=11-4&oh=01_B&oe=69";
+    const OTHER: &str = "https://pps.whatsapp.net/v/t61.24694-24/999_n.jpg?oh=x&oe=y";
+
+    fn live(pairs: &[(&str, &str)]) -> Session {
+        Session {
+            live: pairs
+                .iter()
+                .map(|(id, url)| (id.to_string(), photo_key(url).unwrap()))
+                .collect(),
+            ..Session::default()
+        }
+    }
+
+    #[test]
+    fn chave_da_foto_ignora_a_assinatura() {
+        assert_eq!(photo_key(J1), photo_key(J2));
+        assert_ne!(photo_key(J1), photo_key(OTHER));
+        assert_eq!(
+            photo_key(J1).as_deref(),
+            Some("pps.whatsapp.net/v/t61.24694-24/111_n.jpg")
+        );
+        for bad in [
+            "",
+            "https://evil.example/v/t61.24694-24/111_n.jpg",
+            "data:x",
+        ] {
+            assert_eq!(photo_key(bad), None);
+        }
+    }
+
+    #[test]
+    fn mesmo_whatsapp_em_duas_contas() {
+        let with = |id: &str, photo: &str| Account {
+            photo: photo.into(),
+            ..extra(id)
+        };
+        let accounts = Accounts {
+            list: vec![with(MAIN_ID, J1), with(A, J2), with(B, OTHER)],
+            ..Accounts::default()
+        }
+        .sanitized();
+        let session = live(&[(MAIN_ID, J1), (A, J2), (B, OTHER)]);
+        // A cópia é a que entrou depois; a principal sempre fica.
+        assert_eq!(
+            accounts.duplicates(&session),
+            [(A.to_string(), MAIN_ID.to_string())]
+        );
+        let page = accounts.for_page(MAIN_ID, &HashMap::new(), None, &session);
+        assert_eq!(page["list"][1]["same"], true);
+        assert_eq!(page["list"][2]["same"], false);
+        let page = accounts.for_page(A, &HashMap::new(), None, &session);
+        assert_eq!(page["list"][0]["same"], true);
+        assert_eq!(
+            page["list"][1]["same"], false,
+            "a própria conta não é cópia"
+        );
+        let page = accounts.for_page(B, &HashMap::new(), None, &session);
+        assert_eq!(page["list"][0]["same"], false);
+        assert_eq!(page["list"][1]["same"], false);
+        // Três contas no mesmo número: cada uma vê as outras duas como cópia.
+        let session = live(&[(MAIN_ID, J1), (A, J2), (B, J1)]);
+        let page = accounts.for_page(A, &HashMap::new(), None, &session);
+        assert_eq!(page["list"][0]["same"], true);
+        assert_eq!(page["list"][2]["same"], true);
+        assert_eq!(accounts.duplicates(&session).len(), 2);
+    }
+
+    #[test]
+    fn foto_velha_nao_faz_copia_nem_aparece() {
+        // A principal caiu no QR code com a foto antiga gravada; a extra está
+        // logada no mesmo número. A gravada não conta: nada de cópia, e a
+        // principal vai para a barra sem foto.
+        let with = |id: &str, photo: &str| Account {
+            photo: photo.into(),
+            ..extra(id)
+        };
+        let accounts = Accounts {
+            list: vec![with(MAIN_ID, J1), with(A, J2)],
+            ..Accounts::default()
+        }
+        .sanitized();
+        let mut session = live(&[(A, J2)]);
+        assert!(accounts.duplicates(&session).is_empty());
+        session.offline.insert(MAIN_ID.into());
+        let page = accounts.for_page(A, &HashMap::new(), None, &session);
+        assert_eq!(page["list"][0]["photo"], "");
+        assert_eq!(page["list"][0]["offline"], true);
+        assert_eq!(page["list"][0]["same"], false);
+        assert_eq!(page["list"][1]["photo"], J2);
+        // Mesmo que a página da principal tenha informado a foto antes de
+        // cair: no QR code ela não vale.
+        session.live.insert(MAIN_ID.into(), photo_key(J1).unwrap());
+        assert!(accounts.duplicates(&session).is_empty());
+        // Contas sem foto nunca são dadas como cópia.
+        let blank = Accounts {
+            list: vec![extra(MAIN_ID), extra(A)],
+            ..Accounts::default()
+        };
+        assert!(blank.duplicates(&Session::default()).is_empty());
+    }
+
+    #[test]
+    fn estado_da_sessao_e_nao_lidas_sem_copia() {
+        let state = State::load(None);
+        state.update(|a| {
+            a.list.push(extra(A));
+            a.list.push(extra(B));
+        });
+        assert!(state.set_live(MAIN_ID, photo_key(J1).unwrap()));
+        assert!(
+            !state.set_live(MAIN_ID, photo_key(J2).unwrap()),
+            "mesma foto"
+        );
+        assert!(state.set_live(A, photo_key(J2).unwrap()));
+        state.set_unread(MAIN_ID, 68);
+        state.set_unread(A, 68);
+        state.set_unread(B, 2);
+        // O mesmo WhatsApp em duas contas conta uma vez só.
+        assert_eq!(state.total_unread(), 70);
+        // A principal cai no QR code: a foto dela some e a extra deixa de
+        // ser cópia (é a única sessão logada daquele número).
+        assert!(state.set_offline(MAIN_ID));
+        assert!(!state.set_offline(MAIN_ID));
+        assert!(!state.session().live.contains_key(MAIN_ID));
+        assert_eq!(state.total_unread(), 138);
+        assert!(state.set_online(MAIN_ID));
+        assert!(!state.set_online(MAIN_ID));
+        assert!(state.set_live(MAIN_ID, photo_key(J1).unwrap()));
+        assert_eq!(state.total_unread(), 70);
+    }
+
+    #[test]
+    fn marca_de_vinculada_fica_sem_a_foto() {
+        // Conta vinculada que caiu no QR code perde a foto, mas não volta a
+        // parecer nunca vinculada: o "Voltar" não a apaga.
+        let accounts = Accounts {
+            list: vec![
+                extra(MAIN_ID),
+                Account {
+                    photo: J1.into(),
+                    ..fresh(A)
+                },
+            ],
+            ..Accounts::default()
+        }
+        .sanitized();
+        assert!(accounts.list[1].linked && !accounts.list[1].fresh);
+        let mut cleared = accounts.clone();
+        cleared.list[1].photo.clear();
+        let text = serde_json::to_string(&cleared).unwrap();
+        let back: Accounts = serde_json::from_str::<Accounts>(&text).unwrap().sanitized();
+        assert!(back.list[1].linked);
+        assert!(!back.can_discard(A));
+        // Conta de antes da 1.3.2 sem foto e sem marca nenhuma: sem como
+        // saber se foi vinculada, então também não é apagada sem perguntar.
+        let old =
+            format!(r#"{{"list":[{{"id":"main"}},{{"id":"{A}","photo":"","fresh":false}}]}}"#);
+        let old: Accounts = serde_json::from_str::<Accounts>(&old).unwrap().sanitized();
+        assert!(!old.list[1].linked);
+        assert!(!old.can_discard(A));
     }
 
     #[test]

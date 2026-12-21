@@ -36,6 +36,9 @@ const NOTES_MAX_LINES: usize = 4;
 pub struct Pending {
     update: Mutex<Option<Update>>,
     installing: AtomicBool,
+    /// A última procura terminou sem versão nova: a página pode dizer
+    /// "Atualizado" (sem isso ela só sabe a própria versão).
+    up_to_date: AtomicBool,
 }
 
 /// Item "Verificar atualizações" da bandeja, para trocar o texto.
@@ -97,6 +100,9 @@ fn check_with(app: &AppHandle, manual: bool, popup: bool) {
         };
         match result {
             Ok(Some(update)) => {
+                app.state::<Pending>()
+                    .up_to_date
+                    .store(false, Ordering::SeqCst);
                 let version = update.version.clone();
                 if let Some(item) = app.try_state::<TrayItem>() {
                     let _ = item.0.set_text(format!("Atualizar agora ({version})"));
@@ -108,14 +114,18 @@ fn check_with(app: &AppHandle, manual: bool, popup: bool) {
                 notify(&app, "available", message, popup);
             }
             Ok(None) => {
-                if manual {
-                    notify(&app, "none", json!({}), false);
-                }
+                app.state::<Pending>()
+                    .up_to_date
+                    .store(true, Ordering::SeqCst);
+                // Sem pedido do usuário, a página só marca "Atualizado", sem
+                // aviso. Pedido: o aviso sai na conta da frente (`popup`) e na
+                // que pediu.
+                notify(&app, "none", json!({ "quiet": !manual }), manual);
             }
             Err(error) => {
                 eprintln!("falha ao verificar atualizações: {error}");
                 if manual {
-                    notify(&app, "checkError", json!({}), false);
+                    notify(&app, "checkError", json!({}), true);
                 }
             }
         }
@@ -141,6 +151,11 @@ pub fn post_state(app: &AppHandle, window: &tauri::WebviewWindow) {
             map.insert("popup".into(), false.into());
         }
         bridge::post_to(window, message);
+    } else if pending.up_to_date.load(Ordering::SeqCst) {
+        bridge::post_to(
+            window,
+            json!({ "wl": "update", "state": "none", "quiet": true }),
+        );
     }
 }
 
