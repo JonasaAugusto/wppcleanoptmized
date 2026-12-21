@@ -156,6 +156,7 @@ fn page_ready(app: &AppHandle, label: &str) {
     let on = app.state::<accounts::State>().presenting();
     post_to(&window, json!({ "wl": "presenting", "on": on }));
     accounts::post_list(&window);
+    update::post_state(app, &window);
     if sync::finished(app, label) {
         post_to(&window, json!({ "wl": "sync", "state": "reloaded" }));
     }
@@ -167,13 +168,6 @@ fn broadcast_except(app: &AppHandle, label: &str, message: serde_json::Value) {
         if window.label() != label {
             post_to(&window, message.clone());
         }
-    }
-}
-
-/// Envia um objeto JSON para a página da conta em foco.
-pub fn post_to_page<R: Runtime>(app: &AppHandle<R>, message: serde_json::Value) {
-    if let Some(window) = accounts::active_window(app) {
-        post_to(&window, message);
     }
 }
 

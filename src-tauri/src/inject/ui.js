@@ -228,6 +228,15 @@
       color: var(--WDS-content-default, #fafafa); font: 14.5px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
     .wl-menu-item:hover { background: var(--WDS-surface-highlight, rgba(255,255,255,.1)); }
     .wl-menu-item svg { width: 20px; height: 20px; }
+    /* Atualização: notas da versão e barra de progresso (div, não <progress>:
+       o Sincronizar usa o <progress> do WhatsApp para saber se terminou). */
+    .wl-notes { white-space: pre-line; margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; font-size: 13px;
+      background: var(--WDS-surface-highlight, rgba(255,255,255,.06)); }
+    .wl-error { margin: 0 0 10px; color: var(--WDS-content-critical, #fb5061); }
+    .wl-bar { height: 6px; margin: 6px 0 4px; border-radius: 3px; overflow: hidden; background: var(--WDS-surface-pressed, rgba(255,255,255,.2)); }
+    .wl-bar > span { display: block; height: 100%; border-radius: 3px; background: var(--WDS-accent, #21c063); transition: width .2s ease; }
+    .wl-bar.wl-indet > span { width: 30%; animation: wl-indet 1.2s ease-in-out infinite; }
+    @keyframes wl-indet { from { transform: translateX(-100%) } to { transform: translateX(340%) } }
     .wl-spin { width: 14px; height: 14px; flex: none; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: wl-rot .8s linear infinite; }
     @keyframes wl-rot { to { transform: rotate(360deg) } }
     @media (prefers-reduced-motion: reduce) { .wl-backdrop, .wl-switch, .wl-switch::after, .wl-rail-btn { animation: none; transition: none; } .wl-spin { animation-duration: 2.4s; } }
@@ -539,6 +548,8 @@
       if (openDialog.returnFocus && openDialog.returnFocus.isConnected) openDialog.returnFocus.focus();
       openDialog = null;
       placeResizer();
+      // Aviso de atualização que chegou com outra janela do app aberta.
+      setTimeout(showPendingUpdatePopup, 300);
     }
   }
 
@@ -669,9 +680,7 @@
         h("span", { class: "wl-label" }, "Modo apresentação", h("small", {}, "Desfoca tudo de uma vez para compartilhar a tela: ", h("span", { class: "wl-kbd" }, "Ctrl+Shift+P"))),
         h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); togglePresenting(); } }, presenting ? "Desligar" : "Ligar")),
       h("div", { class: "wl-section" }, "Atualizações"),
-      h("div", { class: "wl-row" },
-        h("span", { class: "wl-label" }, "WhatsApp Lite " + appVersion, h("small", {}, "Verifica sozinho ao abrir.")),
-        h("button", { type: "button", class: "wl-btn", onclick: () => { send("checkUpdate"); toast("Verificando atualizações…"); } }, "Verificar agora")),
+      (updateRowEl = updateRow()),
       h("p", { class: "wl-hint" }, "Tamanho do texto: ", h("span", { class: "wl-kbd" }, "Ctrl +"), " / ", h("span", { class: "wl-kbd" }, "Ctrl −"), " / ", h("span", { class: "wl-kbd" }, "Ctrl 0"),
         ". O zoom, o tamanho e a posição da janela e tudo o que está aqui são salvos e voltam ao abrir o app."),
     ]);
@@ -926,14 +935,138 @@
         else if (d.state === "busy") { clearTimeout(syncTimer); toast("Termine a chamada antes de sincronizar."); }
         return;
       }
-      if (d.wl !== "update") return;
-      if (d.state === "available") {
-        const btn = h("button", { type: "button", class: "wl-btn", onclick: () => { send("installUpdate"); toast("Baixando a atualização…", null, 0); } }, "Instalar agora");
-        toast("Atualização " + String(d.version || "") + " disponível.", btn, 0);
-      } else if (d.state === "none") toast("Você já está na versão mais recente.");
-      else if (d.state === "installing") toast("Instalando a atualização " + String(d.version || "") + "… o app vai reiniciar.", null, 0);
-      else if (d.state === "error") toast("Não foi possível verificar ou instalar a atualização.");
+      if (d.wl === "update") onUpdate(d);
     });
+  }
+
+  // ----------------------------------------------------------- atualização
+  // O host procura versão nova ao abrir e a cada 12 horas. Achando, a conta da
+  // frente mostra o aviso uma vez; "Depois" fecha até a próxima procura. O
+  // botão "Atualizar agora" das configurações só existe com versão nova.
+  const upd = { state: "", version: "", notes: "", percent: null, error: false };
+  let updatePopupLater = false;
+  let updateBody = null;
+  let updateRowEl = null;
+  const UPDATE_FAILED = "Não foi possível baixar ou instalar a atualização. O app continua funcionando nesta versão; tente de novo mais tarde.";
+
+  function onUpdate(d) {
+    if (typeof d.version === "string" && d.version) upd.version = d.version;
+    if (d.state === "none") {
+      upd.state = "";
+      toast("Você já está na versão mais recente (" + appVersion + ").");
+    } else if (d.state === "checkError") {
+      toast("Não foi possível procurar atualizações agora. Confira a internet e tente de novo.");
+      return;
+    } else if (d.state === "available") {
+      upd.state = "available";
+      upd.notes = typeof d.notes === "string" ? d.notes : "";
+      if (d.popup) {
+        if (openDialog) updatePopupLater = true;
+        else openUpdateDialog();
+      }
+    } else if (d.state === "waitingCall" || d.state === "installing") {
+      upd.state = d.state;
+    } else if (d.state === "progress") {
+      upd.state = "progress";
+      const n = Number(d.percent);
+      upd.percent = Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : null;
+    } else if (d.state === "installError") {
+      upd.state = "failed";
+      upd.error = true;
+      if (!(updateBody && updateBody.isConnected)) toast(UPDATE_FAILED, null, 10000);
+    } else return;
+    refreshUpdateUi();
+  }
+
+  const updating = () => upd.state === "waitingCall" || upd.state === "progress" || upd.state === "installing";
+
+  function startUpdate() {
+    upd.error = false;
+    upd.state = "progress";
+    upd.percent = null;
+    send("installUpdate");
+    if (!(updateBody && updateBody.isConnected)) openUpdateDialog();
+    else refreshUpdateUi();
+  }
+
+  function showPendingUpdatePopup() {
+    if (updatePopupLater && !openDialog && upd.state === "available") {
+      updatePopupLater = false;
+      openUpdateDialog();
+    }
+  }
+
+  function openUpdateDialog() {
+    updatePopupLater = false;
+    updateBody = h("div", { "aria-live": "polite" });
+    showDialog("Nova atualização disponível", [updateBody]);
+    renderUpdateBody();
+  }
+
+  function bar(percent) {
+    const fill = h("span", {});
+    if (percent != null) fill.style.width = percent + "%";
+    return h("div", { class: "wl-bar" + (percent == null ? " wl-indet" : ""), role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100",
+      ...(percent == null ? {} : { "aria-valuenow": String(percent) }) }, fill);
+  }
+
+  function renderUpdateBody() {
+    if (!(updateBody && updateBody.isConnected)) return;
+    const v = upd.version;
+    const parts = [];
+    if (upd.state === "waitingCall") {
+      parts.push(h("p", { class: "wl-text" }, "Há uma chamada em andamento. A atualização para a versão " + v + " começa assim que ela terminar."), bar(null));
+    } else if (upd.state === "progress") {
+      parts.push(h("p", { class: "wl-text" }, "Baixando a versão " + v + "…" + (upd.percent != null ? " " + upd.percent + "%" : "")), bar(upd.percent));
+    } else if (upd.state === "installing") {
+      parts.push(h("p", { class: "wl-text" }, "Instalando a versão " + v + ". O WhatsApp Lite vai fechar e abrir de novo sozinho."), bar(100));
+    } else if (upd.state === "available") {
+      parts.push(h("p", { class: "wl-text" }, "A versão " + v + " do WhatsApp Lite está pronta para instalar. Você está na versão " + appVersion + "."));
+      if (upd.notes) parts.push(h("p", { class: "wl-notes" }, upd.notes));
+      if (upd.error) parts.push(h("p", { class: "wl-error", role: "alert" }, UPDATE_FAILED));
+      parts.push(h("p", { class: "wl-text" }, "O app baixa e instala a versão nova e reinicia sozinho. Contas, conversas e preferências continuam como estão."),
+        h("div", { class: "wl-actions" },
+          h("button", { type: "button", class: "wl-btn", onclick: closeDialog }, "Depois"),
+          h("button", { type: "button", class: "wl-btn wl-primary", onclick: startUpdate }, "Atualizar agora")));
+    } else {
+      parts.push(h("p", { class: "wl-error", role: "alert" }, UPDATE_FAILED),
+        h("div", { class: "wl-actions" }, h("button", { type: "button", class: "wl-btn", onclick: closeDialog }, "Fechar")));
+    }
+    updateBody.replaceChildren(...parts);
+  }
+
+  /** Linha "Atualizações" das configurações. */
+  function updateRow() {
+    if (upd.state === "available") {
+      return h("div", { class: "wl-row" },
+        h("span", { class: "wl-label" }, "Nova versão " + upd.version + " disponível", h("small", {}, "Você está na versão " + appVersion + ". O app reinicia sozinho depois de instalar.")),
+        h("button", { type: "button", class: "wl-btn wl-primary", onclick: () => { closeDialog(); startUpdate(); } }, "Atualizar agora"));
+    }
+    if (updating()) {
+      const detail = upd.state === "waitingCall" ? "Começa quando a chamada terminar."
+        : upd.state === "installing" ? "Instalando; o app vai reiniciar."
+        : "Baixando" + (upd.percent != null ? ": " + upd.percent + "%" : "…");
+      return h("div", { class: "wl-row" }, h("span", { class: "wl-label" }, "Atualizando para a versão " + upd.version, h("small", {}, detail)));
+    }
+    return h("div", { class: "wl-row" },
+      h("span", { class: "wl-label" }, "Você está na versão " + appVersion, h("small", {}, "O app procura versão nova ao abrir e a cada 12 horas.")),
+      h("button", { type: "button", class: "wl-btn", onclick: () => { send("checkUpdate"); toast("Procurando atualizações…"); } }, "Procurar atualizações"));
+  }
+
+  function refreshUpdateUi() {
+    renderUpdateBody();
+    if (updateRowEl && updateRowEl.isConnected) {
+      const next = updateRow();
+      updateRowEl.replaceWith(next);
+      updateRowEl = next;
+    }
+    // Aviso fechado durante o download: o progresso segue num aviso embaixo.
+    if (updating() && !(updateBody && updateBody.isConnected) && !(updateRowEl && updateRowEl.isConnected)) {
+      const text = upd.state === "waitingCall" ? "Atualização: esperando a chamada terminar."
+        : upd.state === "installing" ? "Instalando a atualização… o app vai reiniciar."
+        : "Baixando a atualização" + (upd.percent != null ? ": " + upd.percent + "%" : "…");
+      busyToast(text);
+    }
   }
 
   // Um observador só, agrupado por quadro: repõe os botões e a marca do painel

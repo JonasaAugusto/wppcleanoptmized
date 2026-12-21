@@ -9,6 +9,10 @@ on:
       tag:
         description: Tag da versão (ex. v1.3.0)
         required: true
+      notes:
+        description: O que mudou, em uma ou duas frases (aparece no aviso de atualização do app)
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -28,7 +32,7 @@ jobs:
       - run: npm ci
       - name: Testes
         run: cargo test --manifest-path src-tauri/Cargo.toml
-      - name: Build, assinatura e release
+      - name: Build, pacote do atualizador e release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -37,7 +41,12 @@ jobs:
         with:
           tagName: ${{ inputs.tag }}
           releaseName: WhatsApp Lite ${{ inputs.tag }}
-          releaseBody: Baixe WhatsApp-Lite-Setup.exe abaixo. Quem já tem o app recebe a atualização sozinho.
+          # Vai também para as notas do latest.json; o app mostra o resumo e
+          # descarta a linha do Setup.exe.
+          releaseBody: |
+            ${{ inputs.notes }}
+
+            Baixe WhatsApp-Lite-Setup.exe abaixo. Quem já tem o app recebe o aviso de atualização sozinho.
           releaseDraft: false
           includeUpdaterJson: true
       - name: Instalador com nome fixo (link do README)

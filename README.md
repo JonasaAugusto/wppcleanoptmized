@@ -6,7 +6,7 @@ Cliente leve do WhatsApp Web para Windows 10/11. Ele usa o WebView2, que já vem
 
 1. Baixe o instalador: **[WhatsApp-Lite-Setup.exe](https://github.com/JonasaAugusto/wppcleanoptmized/releases/latest/download/WhatsApp-Lite-Setup.exe)** (2,0 MB). O link sempre aponta para a versão mais recente; as versões anteriores ficam em [Releases](https://github.com/JonasaAugusto/wppcleanoptmized/releases).
 2. Dê dois cliques no arquivo baixado.
-   - Se aparecer o aviso azul do Windows ("O Windows protegeu o computador"), clique em **Mais informações → Executar assim mesmo**. O aviso aparece porque o instalador não tem assinatura digital paga.
+   - Se aparecer o aviso azul do Windows ("O Windows protegeu o computador"), clique em **Mais informações → Executar assim mesmo**. O aviso aparece porque o instalador não tem certificado digital pago.
 3. Pronto. O app abre e cria um atalho no Menu Iniciar. Escaneie o QR code com o celular uma vez (WhatsApp → Aparelhos conectados) e o login fica salvo.
 
 Não precisa de permissão de administrador: o app é instalado só para o seu usuário. Para desinstalar, use *Configurações do Windows → Apps → WhatsApp Lite*.
@@ -30,7 +30,7 @@ Não precisa de permissão de administrador: o app é instalado só para o seu u
 | **Exportar/importar tema** | Salve suas cores num `.json` e carregue em outro PC. |
 | **Largura por modo** | A lista de conversas lembra uma largura para a janela normal e outra para a maximizada. |
 | **Menos memória em segundo plano** | Na bandeja, ou com a janela aberta mas sem foco há 1 minuto, o app devolve memória ao Windows (alvo de memória baixo do WebView2). As mensagens e chamadas continuam chegando. |
-| **Atualização automática** | Ao abrir, o app procura uma versão nova e oferece instalar. Só aceita pacotes assinados. |
+| **Atualização automática** | Ao abrir e a cada 12 horas, o app procura uma versão nova. Se houver, aparece o aviso **Nova atualização disponível**, com a versão e um resumo do que mudou: **Atualizar agora** baixa, instala e reinicia o app sozinho, mostrando o progresso; **Depois** fecha o aviso até a próxima procura. Nas configurações, o botão **Atualizar agora** só aparece quando há versão nova; sem ela, aparece a versão atual e **Procurar atualizações**. Com uma chamada em andamento, a atualização espera ela terminar. Contas, conversas e preferências continuam como estão. O app só instala pacotes publicados por este projeto, conferidos com a chave pública que vem dentro dele. |
 | **Bandeja do sistema** | Fechar a janela deixa o app na bandeja, e as notificações continuam chegando. O ícone mostra quantas mensagens não lidas há, somando todas as contas. Clique com o botão direito para *Iniciar com o Windows* ou *Sair*. |
 | **Links** | Links externos abrem no seu navegador padrão. |
 
@@ -114,9 +114,9 @@ Cada item foi medido da mesma forma. Nenhum reduziu a memória além da variaç�
 
 ## Qualidade
 
-- 29 testes automatizados em Rust: regras de origem, permissões, preferências, lista de contas, hash de senha, espera após erros e alvo de memória.
+- 30 testes automatizados em Rust: regras de origem, permissões, preferências, lista de contas, resumo das notas de atualização, hash de senha, espera após erros e alvo de memória.
 - **CI no GitHub Actions** a cada push: `cargo fmt --check`, `clippy -D warnings`, testes e checagem de sintaxe dos scripts injetados.
-- **Release** pelo workflow manual *Release*. Ele compila, assina e publica o instalador e o `latest.json` do atualizador. Precisa dos secrets `TAURI_SIGNING_PRIVATE_KEY` e `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+- **Release** pelo workflow manual *Release*. Ele compila, gera o pacote do atualizador com a chave privada do projeto e publica o instalador e o `latest.json`. O campo opcional *notes* vira o resumo mostrado no aviso de atualização. Precisa dos secrets `TAURI_SIGNING_PRIVATE_KEY` e `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
 ## Compilar a partir do código
 
@@ -129,7 +129,7 @@ npm install
 npm run dev      # roda em modo de desenvolvimento
 npm run build    # gera o instalador em src-tauri/target/release/bundle/nsis/
 npm test         # testes do Rust
-# instalador assinado (atualizações): defina TAURI_SIGNING_PRIVATE_KEY com o caminho da chave
+# pacote do atualizador: defina TAURI_SIGNING_PRIVATE_KEY com o caminho da chave
 ```
 
 ## Privacidade e segurança

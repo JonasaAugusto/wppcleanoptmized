@@ -40,7 +40,7 @@ const UI_SCRIPT: &str = include_str!("inject/ui.js");
 
 /// A visibilidade fica de fora: fechar manda para a bandeja, e a próxima
 /// execução não deve nascer escondida por causa disso.
-fn saved_state() -> StateFlags {
+pub(crate) fn saved_state() -> StateFlags {
     StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
 }
 
