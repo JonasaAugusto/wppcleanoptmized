@@ -15,8 +15,11 @@
 //! notificações e chamadas continuam chegando em todas. Suspender as outras
 //! (TrySuspend) pararia os timers da página e as notificações.
 //!
-//! A página só pede (adicionar, trocar, remover); quem decide é o host, e
-//! remover uma conta pede confirmação numa caixa do Windows, fora da página.
+//! A página só pede (adicionar, trocar, remover, voltar); quem decide é o
+//! host, e remover uma conta pede confirmação numa caixa do Windows, fora da
+//! página. A exceção é o "Voltar" da tela do QR code de uma conta que acabou
+//! de ser adicionada e nunca foi vinculada: ela sai sem perguntar, porque não
+//! há sessão nenhuma a perder (veja `go_back`).
 
 use std::collections::HashMap;
 use std::fs;
@@ -56,6 +59,10 @@ pub struct Account {
     pub id: String,
     /// Foto de perfil informada pela página da própria conta.
     pub photo: String,
+    /// Adicionada pelo "+ WhatsApp" e ainda não vinculada (o QR code nunca foi
+    /// lido). Só uma conta assim sai pelo "Voltar" sem confirmação. Contas
+    /// gravadas antes da 1.3.1 não têm o campo e ficam `false`.
+    pub fresh: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -74,7 +81,7 @@ impl Default for Accounts {
         Self {
             list: vec![Account {
                 id: MAIN_ID.into(),
-                photo: String::new(),
+                ..Account::default()
             }],
             active: MAIN_ID.into(),
             pending_removal: Vec::new(),
@@ -144,6 +151,10 @@ impl Accounts {
             if !is_photo_url(&account.photo) {
                 account.photo.clear();
             }
+            // Conta que já mostrou a foto de perfil foi vinculada.
+            if !account.photo.is_empty() {
+                account.fresh = false;
+            }
             if account.id == MAIN_ID {
                 if !main_seen {
                     main_seen = true;
@@ -176,8 +187,42 @@ impl Accounts {
         self.list.iter().position(|a| a.id == id).map(|i| i + 1)
     }
 
-    /// O que a página de uma conta recebe para desenhar as fotos na barra.
-    pub fn for_page(&self, own: &str, unread: &HashMap<String, u32>) -> serde_json::Value {
+    /// Conta que o "Voltar" pode apagar sem perguntar: extra (nunca a
+    /// principal), ainda na lista e nunca vinculada.
+    pub fn can_discard(&self, id: &str) -> bool {
+        is_extra_id(id) && self.list.iter().any(|a| a.id == id && a.fresh)
+    }
+
+    /// Conta adicionada que ainda espera o QR code, se houver: só a última da
+    /// lista (a mais recente). Uma conta nova mais antiga que tenha ficado com
+    /// a marca por engano não é reaberta pelo "+ WhatsApp" para sempre.
+    pub fn waiting_link(&self) -> Option<&str> {
+        self.list
+            .last()
+            .filter(|a| a.fresh && is_extra_id(&a.id))
+            .map(|a| a.id.as_str())
+    }
+
+    /// Para onde o "Voltar" da conta `own` leva: a conta de onde se veio, se
+    /// ainda existir e já estiver vinculada; senão a principal. A principal
+    /// não tem "Voltar" (`None`), nem uma conta que não está na lista.
+    pub fn back_target(&self, own: &str, previous: Option<&str>) -> Option<String> {
+        if own == MAIN_ID || !self.contains(own) {
+            return None;
+        }
+        let came_from =
+            previous.filter(|p| *p != own && self.list.iter().any(|a| a.id == *p && !a.fresh));
+        Some(came_from.unwrap_or(MAIN_ID).to_string())
+    }
+
+    /// O que a página de uma conta recebe para desenhar as fotos na barra e,
+    /// na tela do QR code, o "Voltar" (`back`: a conta para onde ele leva).
+    pub fn for_page(
+        &self,
+        own: &str,
+        unread: &HashMap<String, u32>,
+        previous: Option<&str>,
+    ) -> serde_json::Value {
         let list: Vec<_> = self
             .list
             .iter()
@@ -187,11 +232,13 @@ impl Accounts {
                     "id": a.id,
                     "n": i + 1,
                     "photo": a.photo,
+                    "fresh": a.fresh,
                     "unread": unread.get(&a.id).copied().unwrap_or(0),
                 })
             })
             .collect();
-        json!({ "wl": "accounts", "self": own, "list": list })
+        let back = self.back_target(own, previous);
+        json!({ "wl": "accounts", "self": own, "list": list, "back": back })
     }
 }
 
@@ -205,6 +252,8 @@ pub struct State {
     creating: Mutex<()>,
     /// Modo apresentação: vale para todas as contas, só nesta sessão.
     presenting: AtomicBool,
+    /// Conta que estava na frente antes da atual: destino do "Voltar".
+    previous: Mutex<Option<String>>,
 }
 
 impl State {
@@ -216,6 +265,7 @@ impl State {
             unread: Mutex::default(),
             creating: Mutex::default(),
             presenting: AtomicBool::new(false),
+            previous: Mutex::default(),
         }
     }
 
@@ -279,9 +329,40 @@ impl State {
         self.presenting.store(on, Ordering::SeqCst);
     }
 
+    fn previous(&self) -> Option<String> {
+        self.previous.lock().ok().and_then(|p| p.clone())
+    }
+
+    /// Torna `id` a conta da frente, lembrando de onde se veio.
+    fn set_active(&self, id: &str) {
+        let before = self.active();
+        if before != id {
+            if let Ok(mut previous) = self.previous.lock() {
+                *previous = Some(before);
+            }
+        }
+        self.update(|a| a.active = id.to_string());
+    }
+
+    /// Tira da lista a conta nunca vinculada, numa única alteração: se ela
+    /// acabou de ser vinculada (ou não pode ser descartada por outro motivo),
+    /// nada muda. O perfil vai para a fila de apagar. Verdadeiro se saiu.
+    fn discard_unlinked(&self, id: &str) -> bool {
+        let mut discarded = false;
+        self.update(|a| {
+            if a.can_discard(id) {
+                a.list.retain(|account| account.id != id);
+                a.pending_removal.push(id.to_string());
+                discarded = true;
+            }
+        });
+        discarded
+    }
+
     fn page_message(&self, own: &str) -> serde_json::Value {
         let unread = self.unread.lock().map(|u| u.clone()).unwrap_or_default();
-        self.get().for_page(own, &unread)
+        self.get()
+            .for_page(own, &unread, self.previous().as_deref())
     }
 }
 
@@ -372,7 +453,7 @@ pub fn switch_to(app: &AppHandle, id: &str) {
         return;
     };
     let from = active_window(app).filter(|w| w.label() != to.label());
-    state.update(|a| a.active = id.to_string());
+    state.set_active(id);
 
     // A janela que entra assume a posição e o tamanho da que sai.
     let geometry = from.as_ref().and_then(|w| {
@@ -406,19 +487,78 @@ pub fn switch_to(app: &AppHandle, id: &str) {
     broadcast(app);
 }
 
-/// Conta nova: perfil novo, QR code na frente.
+/// Conta nova: perfil novo, QR code na frente. Se já há uma conta adicionada
+/// esperando o QR code, ela volta para a frente em vez de nascer outra (perfis
+/// abandonados no QR code não se acumulam).
 pub fn add(app: &AppHandle) {
     if app.state::<lock::LockState>().is_locked() {
         return;
     }
-    let id = id_from_bytes(&lock::random_bytes::<16>());
-    app.state::<State>().update(|a| {
-        a.list.push(Account {
-            id: id.clone(),
-            photo: String::new(),
-        })
+    let state = app.state::<State>();
+    let waiting = state.get().waiting_link().map(str::to_string);
+    let id = waiting.unwrap_or_else(|| {
+        let id = id_from_bytes(&lock::random_bytes::<16>());
+        state.update(|a| {
+            a.list.push(Account {
+                id: id.clone(),
+                photo: String::new(),
+                fresh: true,
+            })
+        });
+        id
     });
     switch_to(app, &id);
+}
+
+/// "Voltar" na tela do QR code da conta `own` (a da janela que pediu, nunca
+/// um id vindo da página). Leva de volta à conta anterior. Se `own` foi
+/// adicionada e nunca vinculada, ela sai: janela fechada, fora da lista e o
+/// perfil apagado em seguida (ou na próxima abertura, se o WebView2 ainda o
+/// prender). A principal e contas já vinculadas nunca são apagadas aqui.
+pub fn go_back(app: &AppHandle, own: &str) {
+    if app.state::<lock::LockState>().is_locked() {
+        return;
+    }
+    let state = app.state::<State>();
+    let Some(target) = state.get().back_target(own, state.previous().as_deref()) else {
+        return;
+    };
+    if state.active() == own {
+        switch_to(app, &target);
+        // A troca não aconteceu (app bloqueado no meio do caminho, janela do
+        // destino que não abriu): a janela visível fica, nada é apagado e o
+        // botão da página volta a responder sozinho.
+        if state.active() == own {
+            return;
+        }
+    }
+    // "Nunca vinculada" é conferido no mesmo passo que a tira da lista, para
+    // não apagar uma conta que a página já deu como vinculada. Não cobre um
+    // QR code lido no último instante, antes de a lista de conversas aparecer:
+    // aí a sessão neste computador é apagada e o celular pode continuar
+    // listando este aparelho até ser desconectado por lá.
+    if state.discard_unlinked(own) {
+        forget(app, own);
+        delete_pending_profiles(app);
+    }
+}
+
+/// A página da conta mostrou a barra de ícones ou a lista de conversas: o QR
+/// code foi lido e ela deixa de ser descartável pelo "Voltar".
+pub fn mark_linked(app: &AppHandle, label: &str) {
+    let Some(id) = id_for_label(label) else {
+        return;
+    };
+    let mut changed = false;
+    app.state::<State>().update(|a| {
+        if let Some(account) = a.list.iter_mut().find(|a| a.id == id && a.fresh) {
+            account.fresh = false;
+            changed = true;
+        }
+    });
+    if changed {
+        broadcast(app);
+    }
 }
 
 /// Remove uma conta extra deste computador, com confirmação do Windows.
@@ -496,8 +636,9 @@ pub fn set_photo(app: &AppHandle, label: &str, photo: &str) {
     let mut changed = false;
     app.state::<State>().update(|a| {
         if let Some(account) = a.list.iter_mut().find(|account| account.id == id) {
-            changed = account.photo != photo;
+            changed = account.photo != photo || account.fresh;
             account.photo = photo.to_string();
+            account.fresh = false;
         }
     });
     if changed {
@@ -603,7 +744,14 @@ mod tests {
     fn extra(id: &str) -> Account {
         Account {
             id: id.into(),
-            photo: String::new(),
+            ..Account::default()
+        }
+    }
+
+    fn fresh(id: &str) -> Account {
+        Account {
+            fresh: true,
+            ..extra(id)
         }
     }
 
@@ -653,12 +801,14 @@ mod tests {
                 Account {
                     id: MAIN_ID.into(),
                     photo: "https://pps.whatsapp.net/p.jpg".into(),
+                    fresh: true,
                 },
                 extra(A),
                 extra("invalida"),
                 Account {
                     id: B.into(),
                     photo: "javascript:alert(1)".into(),
+                    fresh: true,
                 },
                 extra(MAIN_ID),
             ],
@@ -669,7 +819,10 @@ mod tests {
         let ids: Vec<_> = accounts.list.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, [MAIN_ID, A, B]);
         assert_eq!(accounts.list[0].photo, "https://pps.whatsapp.net/p.jpg");
+        // A principal nunca é "nova", mesmo que o arquivo diga o contrário.
+        assert!(!accounts.list[0].fresh);
         assert!(accounts.list[2].photo.is_empty());
+        assert!(accounts.list[2].fresh);
         assert_eq!(accounts.active, MAIN_ID);
         // Conta ainda na lista não pode ter o perfil apagado.
         assert_eq!(accounts.pending_removal, ["c".repeat(32)]);
@@ -680,18 +833,153 @@ mod tests {
     #[test]
     fn mensagem_para_a_pagina() {
         let accounts = Accounts {
-            list: vec![extra(MAIN_ID), extra(A)],
+            list: vec![extra(MAIN_ID), fresh(A)],
             active: A.into(),
             pending_removal: Vec::new(),
         };
         let unread = HashMap::from([(A.to_string(), 4)]);
-        let page = accounts.for_page(MAIN_ID, &unread);
+        let page = accounts.for_page(MAIN_ID, &unread, None);
         assert_eq!(page["wl"], "accounts");
         assert_eq!(page["self"], MAIN_ID);
         assert_eq!(page["list"][0]["unread"], 0);
+        assert_eq!(page["list"][0]["fresh"], false);
         assert_eq!(page["list"][1]["id"], A);
         assert_eq!(page["list"][1]["n"], 2);
         assert_eq!(page["list"][1]["unread"], 4);
+        assert_eq!(page["list"][1]["fresh"], true);
+        // A principal não tem "Voltar"; a conta nova volta para a principal.
+        assert!(page["back"].is_null());
+        assert_eq!(accounts.for_page(A, &unread, None)["back"], MAIN_ID);
+    }
+
+    #[test]
+    fn so_conta_nova_nunca_vinculada_e_descartavel() {
+        let accounts = Accounts {
+            list: vec![fresh(MAIN_ID), extra(A), fresh(B)],
+            active: B.into(),
+            pending_removal: Vec::new(),
+        };
+        // Mesmo marcada (arquivo adulterado), a principal nunca é descartável.
+        assert!(!accounts.can_discard(MAIN_ID));
+        assert!(!accounts.can_discard(A), "conta já vinculada");
+        assert!(accounts.can_discard(B));
+        assert!(
+            !accounts.can_discard(&"c".repeat(32)),
+            "conta fora da lista"
+        );
+        assert!(!accounts.can_discard(""));
+        assert_eq!(accounts.waiting_link(), Some(B));
+
+        // O "+ WhatsApp" só reabre a conta nova se ela for a última da lista:
+        // uma marca esquecida numa conta mais antiga não trava novas contas.
+        let accounts = Accounts {
+            list: vec![extra(MAIN_ID), fresh(A), extra(B)],
+            ..Accounts::default()
+        };
+        assert!(accounts.can_discard(A));
+        assert_eq!(accounts.waiting_link(), None);
+        let accounts = Accounts {
+            list: vec![fresh(MAIN_ID)],
+            ..Accounts::default()
+        };
+        assert_eq!(accounts.waiting_link(), None, "a principal nunca espera QR");
+
+        // Mostrou a foto de perfil: foi vinculada.
+        let mut with_photo = fresh(B);
+        with_photo.photo = "https://pps.whatsapp.net/b.jpg".into();
+        let accounts = Accounts {
+            list: vec![extra(MAIN_ID), with_photo],
+            ..Accounts::default()
+        }
+        .sanitized();
+        assert!(!accounts.can_discard(B));
+        assert_eq!(accounts.waiting_link(), None);
+    }
+
+    #[test]
+    fn voltar_tira_so_a_conta_nova() {
+        let state = State::load(None);
+        state.update(|a| {
+            a.list.push(extra(A));
+            a.list.push(fresh(B));
+        });
+        assert!(!state.discard_unlinked(MAIN_ID));
+        assert!(!state.discard_unlinked(A));
+        assert_eq!(state.get().list.len(), 3);
+        assert!(state.get().pending_removal.is_empty());
+
+        assert!(state.discard_unlinked(B));
+        let after = state.get();
+        let ids: Vec<_> = after.list.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, [MAIN_ID, A]);
+        // O perfil fica na fila para apagar (agora ou na próxima abertura).
+        assert_eq!(after.pending_removal, [B]);
+        assert!(!state.discard_unlinked(B), "só uma vez");
+
+        // Vinculada um instante antes do "Voltar": nada sai.
+        state.update(|a| a.list.push(fresh(&"c".repeat(32))));
+        state.update(|a| a.list[2].fresh = false);
+        assert!(!state.discard_unlinked(&"c".repeat(32)));
+        assert_eq!(state.get().list.len(), 3);
+    }
+
+    #[test]
+    fn voltar_leva_a_conta_anterior() {
+        let accounts = Accounts {
+            list: vec![extra(MAIN_ID), extra(A), fresh(B)],
+            active: B.into(),
+            pending_removal: Vec::new(),
+        };
+        assert_eq!(accounts.back_target(B, Some(A)).as_deref(), Some(A));
+        assert_eq!(
+            accounts.back_target(B, Some(MAIN_ID)).as_deref(),
+            Some(MAIN_ID)
+        );
+        // Sem origem, origem sumida ou a própria: a principal.
+        assert_eq!(accounts.back_target(B, None).as_deref(), Some(MAIN_ID));
+        let gone = "c".repeat(32);
+        assert_eq!(
+            accounts.back_target(B, Some(&gone)).as_deref(),
+            Some(MAIN_ID)
+        );
+        assert_eq!(accounts.back_target(B, Some(B)).as_deref(), Some(MAIN_ID));
+        // Conta vinculada que caiu no QR code volta para a conta de onde veio.
+        assert_eq!(
+            accounts.back_target(A, Some(MAIN_ID)).as_deref(),
+            Some(MAIN_ID)
+        );
+        assert_eq!(accounts.back_target(A, Some(B)).as_deref(), Some(MAIN_ID));
+        // Principal e conta fora da lista: sem "Voltar".
+        assert_eq!(accounts.back_target(MAIN_ID, Some(A)), None);
+        assert_eq!(accounts.back_target(&gone, Some(A)), None);
+        assert_eq!(Accounts::default().back_target(MAIN_ID, None), None);
+
+        let state = State::load(None);
+        state.update(|a| a.list.push(extra(A)));
+        state.set_active(A);
+        state.set_active(A);
+        assert_eq!(state.previous().as_deref(), Some(MAIN_ID));
+        state.set_active(MAIN_ID);
+        assert_eq!(state.previous().as_deref(), Some(A));
+    }
+
+    #[test]
+    fn arquivo_antigo_sem_marca_de_conta_nova() {
+        let old =
+            format!(r#"{{"list":[{{"id":"main"}},{{"id":"{A}","photo":""}}],"active":"{A}"}}"#);
+        let accounts: Accounts = serde_json::from_str(&old).unwrap();
+        let accounts = accounts.sanitized();
+        assert!(
+            !accounts.can_discard(A),
+            "conta da 1.3.0 nunca é apagada pelo Voltar"
+        );
+        let text = serde_json::to_string(&Accounts {
+            list: vec![extra(MAIN_ID), fresh(A)],
+            ..Accounts::default()
+        })
+        .unwrap();
+        let back: Accounts = serde_json::from_str(&text).unwrap();
+        assert!(back.can_discard(A));
     }
 
     #[test]

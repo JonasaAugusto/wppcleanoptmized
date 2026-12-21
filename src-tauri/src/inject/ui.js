@@ -1,6 +1,7 @@
 // Interface própria do WhatsApp Lite dentro da página: largura ajustável da
 // lista de conversas, desfoque de privacidade, editor de cores do tema, fotos
-// das outras contas na barra de ícones e o "Sincronizar" do menu ⋮.
+// das outras contas na barra de ícones, o "Sincronizar" do menu ⋮ e o
+// "Voltar" na tela do QR code de uma conta adicionada.
 //
 // Cada conta tem a sua janela com este mesmo script. O host repassa a todas
 // as mudanças de preferência feitas em qualquer uma.
@@ -266,12 +267,27 @@
       background: var(--WDS-surface-highlight, rgba(255,255,255,.06)); }
     .wl-error { margin: 0 0 10px; color: var(--WDS-content-critical, #fb5061); }
     .wl-bar { height: 6px; margin: 6px 0 4px; border-radius: 3px; overflow: hidden; background: var(--WDS-surface-pressed, rgba(255,255,255,.2)); }
+    /* Voltar na tela do QR code: na linha do logo do WhatsApp, à direita, que
+       fica vazia em qualquer tamanho de janela (o cartão do QR code é
+       centralizado e, em janela baixa ou estreita, sobe até perto do topo).
+       Absoluto, não fixo: se a página rolar, ele rola junto e não flutua sobre
+       o QR code. Verde fixo do WhatsApp, e não o destaque do tema: o login é
+       claro ou escuro conforme o sistema, e um destaque claro sumiria nele. */
+    .wl-back { all: unset; box-sizing: border-box; position: absolute; z-index: 2147482500; top: 6px; right: 24px; display: inline-flex; align-items: center; gap: 8px;
+      height: 32px; padding: 0 16px 0 10px; border-radius: 999px; cursor: pointer; background: #21c063; color: #0a0a0a;
+      font: 600 15px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; box-shadow: 0 2px 8px rgba(0,0,0,.2);
+      transition: filter .12s ease, transform .12s ease; animation: wl-fade .15s ease; }
+    .wl-back:hover { filter: brightness(1.08); }
+    .wl-back:active { transform: translateY(1px); }
+    .wl-back:focus-visible { box-shadow: 0 0 0 2px #fff, 0 0 0 4px #0a0a0a; }
+    .wl-back:disabled { opacity: .6; cursor: progress; }
+    .wl-back svg { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
     .wl-bar > span { display: block; height: 100%; border-radius: 3px; background: var(--WDS-accent, #21c063); transition: width .2s ease; }
     .wl-bar.wl-indet > span { width: 30%; animation: wl-indet 1.2s ease-in-out infinite; }
     @keyframes wl-indet { from { transform: translateX(-100%) } to { transform: translateX(340%) } }
     .wl-spin { width: 14px; height: 14px; flex: none; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: wl-rot .8s linear infinite; }
     @keyframes wl-rot { to { transform: rotate(360deg) } }
-    @media (prefers-reduced-motion: reduce) { .wl-backdrop, .wl-switch, .wl-switch::after, .wl-rail-btn { animation: none; transition: none; } .wl-spin { animation-duration: 2.4s; } }
+    @media (prefers-reduced-motion: reduce) { .wl-backdrop, .wl-switch, .wl-switch::after, .wl-rail-btn, .wl-back { animation: none; transition: none; } .wl-spin { animation-duration: 2.4s; } }
   `;
 
   function styleElement(id, text) {
@@ -361,6 +377,8 @@
     reset: ["M4 4v5h5", "M4.5 9A8 8 0 1 1 4 13"],
     // Duas setas em círculo.
     sync: ["M20 11a8 8 0 0 0-14.3-4.9L4 8", "M4 3.5V8h4.5", "M4 13a8 8 0 0 0 14.3 4.9L20 16", "M20 20.5V16h-4.5"],
+    // Seta para a esquerda.
+    back: ["M19 12H5", "M11 6l-6 6 6 6"],
   };
 
   /** Balão do WhatsApp com o fone, e um "+" no canto: abrir mais uma conta. */
@@ -409,7 +427,7 @@
   // ------------------------------------------------------------- contas
   // O host manda a lista de contas; esta janela é a `self`. As fotos das
   // outras ficam entre a galeria e a foto de perfil desta conta.
-  let accounts = { self: "", list: [] };
+  let accounts = { self: "", list: [], back: "" };
   let photoSent = "";
 
   function readAccounts(d) {
@@ -421,7 +439,10 @@
         n: Number(a.n) || 0,
         photo: typeof a.photo === "string" && a.photo.startsWith("https://") ? a.photo : "",
         unread: Math.max(0, Number(a.unread) || 0),
+        fresh: a.fresh === true,
       })),
+      // Conta para onde o "Voltar" do QR code leva; vazio = sem botão.
+      back: typeof d.back === "string" ? d.back : "",
     };
   }
 
@@ -485,6 +506,63 @@
         main ? null : h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); send("removeAccount", { id: a.id }); } }, "Remover deste computador"),
         isSelf ? null : h("button", { type: "button", class: "wl-btn wl-primary", onclick: () => { closeDialog(); send("switchAccount", { id: a.id }); } }, "Abrir")),
     ]);
+  }
+
+  // --------------------------------------- "Voltar" na tela do QR code
+  // Conta extra parada no QR code (acabou de ser adicionada, ou foi
+  // desconectada pelo celular). O host diz para qual conta o botão leva
+  // (`back`, vazio na principal e com uma conta só) e decide o resto: a conta
+  // que nunca foi vinculada sai e tem a sessão apagada; uma já vinculada só
+  // fica para trás, ainda na barra.
+  const QR_SEL = '[data-testid="link-device-qr-code"]';
+  // Conta logada: barra de ícones ou lista de conversas na tela.
+  const LINKED_SEL = '[data-testid="navbar-footer-section"], [data-testid="navbar-primary-section"], #side, #pane-side';
+  let linkedSent = false;
+  let backBtn = null;
+  let backTimer = 0;
+
+  const backShown = () => !!(backBtn && backBtn.isConnected);
+
+  function goBack() {
+    if (!backBtn || backBtn.disabled) return;
+    backBtn.disabled = true;
+    send("accountBack");
+    // Se o host não trocar de conta (app bloqueado, por exemplo), o botão volta.
+    clearTimeout(backTimer);
+    backTimer = setTimeout(() => { if (backBtn) backBtn.disabled = false; }, 3000);
+  }
+
+  // Avisa o host, uma vez por carga, que a conta está logada (deixa de ser
+  // "conta nova"). Também chamada direto pelo observador: com a janela
+  // escondida o requestAnimationFrame do tick() fica parado.
+  function checkLinked() {
+    const linked = !!document.querySelector(LINKED_SEL);
+    if (linked && !linkedSent) {
+      linkedSent = true;
+      send("accountLinked");
+    }
+    return linked;
+  }
+
+  function ensureBack() {
+    const linked = checkLinked();
+    const target = accounts.back ? accounts.list.find((a) => a.id === accounts.back) : null;
+    const show = !!target && !linked && accounts.self !== "main" && !!document.querySelector(QR_SEL);
+    if (!show) {
+      if (backBtn) backBtn.remove();
+      return;
+    }
+    const me = accounts.list.find((a) => a.id === accounts.self);
+    const label = me && me.fresh
+      ? "Voltar para a Conta " + target.n + " sem adicionar esta conta"
+      : "Voltar para a Conta " + target.n + " (esta conta continua na barra)";
+    if (!backBtn) backBtn = h("button", { type: "button", class: "wl-back", "data-wl-back": "", onclick: goBack }, icon(ICONS.back), h("span", {}, "Voltar"));
+    if (backBtn.title !== label) {
+      backBtn.title = label;
+      backBtn.setAttribute("aria-label", label);
+    }
+    // Primeiro no <body>: é o primeiro item do Tab.
+    if (!backBtn.isConnected) document.body.prepend(backBtn);
   }
 
   function ensureRail() {
@@ -719,6 +797,20 @@
   }
 
   // ------------------------------------------------------------- eventos
+  // Esc na tela do QR code = "Voltar", menos com um aviso aberto (do app ou
+  // do WhatsApp, como o do ⓘ de "Continuar conectado": o Esc é para fechá-lo)
+  // ou digitando (a tela de entrar com o número de telefone tem campo de texto).
+  const PAGE_DIALOG_SEL = '[role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.repeat || e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return;
+    if (!backShown() || openDialog || document.querySelector(PAGE_DIALOG_SEL)) return;
+    const el = document.activeElement;
+    const typing = el && (el.isContentEditable || el.tagName === "TEXTAREA" || el.tagName === "SELECT"
+      || (el.tagName === "INPUT" && !["checkbox", "radio", "button", "submit", "reset"].includes(el.type)));
+    if (typing) return;
+    e.preventDefault(); e.stopPropagation();
+    goBack();
+  }, true);
   window.addEventListener("keydown", (e) => {
     if (!e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey || e.repeat) return;
     if (e.code === "KeyX") {
@@ -961,7 +1053,7 @@
         if (presenting !== !!d.on) { presenting = !!d.on; applyState(); }
         return;
       }
-      if (d.wl === "accounts") { accounts = readAccounts(d); renderAccounts(); return; }
+      if (d.wl === "accounts") { accounts = readAccounts(d); renderAccounts(); ensureBack(); return; }
       if (d.wl === "sync") {
         if (d.state === "reloaded") watchSyncDone();
         else if (d.state === "busy") { clearTimeout(syncTimer); toast("Termine a chamada antes de sincronizar."); }
@@ -1108,6 +1200,7 @@
     scheduled = false;
     ensureRail();
     ensureAccounts();
+    ensureBack();
     injectSyncItem();
     markPane();
     syncRail();
@@ -1121,6 +1214,7 @@
     // estar velho (preferências mudadas, outras contas).
     send("ready");
     new MutationObserver(() => {
+      if (!linkedSent) checkLinked();
       if (!scheduled) { scheduled = true; requestAnimationFrame(tick); }
     }).observe(document.body, { childList: true, subtree: true });
   }

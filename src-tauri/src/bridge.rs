@@ -82,7 +82,9 @@ unsafe fn register(
 /// mandá-las, então nenhuma delas faz algo perigoso: preferências são
 /// revalidadas, "lock" só bloqueia, a atualização só instala pacote assinado,
 /// "sync" só recarrega a própria conta e remover uma conta pede confirmação
-/// numa caixa do Windows, fora da página.
+/// numa caixa do Windows, fora da página. "accountBack" só apaga sem perguntar
+/// a conta da própria janela (nunca um id vindo da página), e só se ela for
+/// extra e nunca tiver sido vinculada; "accountLinked" só tira essa marca.
 fn handle_message(app: &AppHandle, label: &str, json: &str) {
     if json.len() > settings::MAX_MESSAGE_LEN {
         return;
@@ -122,6 +124,13 @@ fn handle_message(app: &AppHandle, label: &str, json: &str) {
         "addAccount" => spawn(|app, _| accounts::add(app), String::new()),
         "switchAccount" => spawn(accounts::switch_to, id),
         "removeAccount" => spawn(accounts::remove, id),
+        // "Voltar" na tela do QR code: a conta é a da janela que pediu.
+        "accountBack" => {
+            if let Some(own) = accounts::id_for_label(label) {
+                spawn(accounts::go_back, own.to_string());
+            }
+        }
+        "accountLinked" => accounts::mark_linked(app, label),
         // Clique numa notificação: traz a conta que a mostrou.
         "focus" => {
             if let Some(own) = accounts::id_for_label(label) {

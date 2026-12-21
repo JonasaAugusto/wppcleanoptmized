@@ -42,6 +42,7 @@ As preferências ficam em `%APPDATA%\dev.local.whatsapplite\settings.json` e a l
 - **Só uma na frente.** A conta em foco fica visível. As outras ficam escondidas e com o alvo de memória baixo do WebView2 (o mesmo modo da bandeja), mas rodando: **mensagens, notificações e chamadas continuam chegando em todas**. Clicar numa notificação traz a conta que a mostrou. O app não suspende as outras contas, porque suspender pararia as notificações.
 - **Custo de memória.** Os perfis dividem o processo do navegador, o da GPU e o de rede do WebView2, então uma conta extra custa basicamente o processo da página dela e o do *service worker*, não um navegador inteiro. Esse custo **ainda não foi medido** com várias contas. Como referência, medida com uma conta só (tabela abaixo): o processo da página do WhatsApp Web reserva cerca de 450 MB, e o app inteiro em segundo plano ficou entre 153 e 255 MB de RAM em uso.
 - **Ao abrir o app**, a conta que estava na frente abre primeiro e as outras sobem uma de cada vez, a cada 3 segundos.
+- **Desistir de uma conta nova:** na tela do QR code, **← Voltar** (ou `Esc`) leva de volta à conta anterior; se o QR code nunca foi lido, a conta nova é descartada e a sessão dela neste computador é apagada (na hora ou na próxima abertura do app). Uma conta já vinculada que caiu no QR code só fica para trás, ainda na barra.
 - **Remover uma conta** apaga a sessão dela só neste computador, depois de uma confirmação do Windows; as outras não mudam. Para o celular também tirar o computador da lista de aparelhos conectados, use antes ⋮ → Desconectar dentro da conta. A conta principal sai pelo próprio ⋮ → Desconectar.
 
 ## Sincronizar: o que resolve e o que não resolve
@@ -114,7 +115,7 @@ Cada item foi medido da mesma forma. Nenhum reduziu a memória além da variaç�
 
 ## Qualidade
 
-- 30 testes automatizados em Rust: regras de origem, permissões, preferências, lista de contas, resumo das notas de atualização, hash de senha, espera após erros e alvo de memória.
+- 34 testes automatizados em Rust: regras de origem, permissões, preferências, lista de contas, resumo das notas de atualização, hash de senha, espera após erros e alvo de memória.
 - **CI no GitHub Actions** a cada push: `cargo fmt --check`, `clippy -D warnings`, testes e checagem de sintaxe dos scripts injetados.
 - **Release** pelo workflow manual *Release*. Ele compila, gera o pacote do atualizador com a chave privada do projeto e publica o instalador e o `latest.json`. O campo opcional *notes* vira o resumo mostrado no aviso de atualização. Precisa dos secrets `TAURI_SIGNING_PRIVATE_KEY` e `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
@@ -135,7 +136,7 @@ npm test         # testes do Rust
 ## Privacidade e segurança
 
 - O app só carrega `https://web.whatsapp.com`. Qualquer outro endereço abre no navegador.
-- Cada conta fica no seu próprio perfil do WebView2; uma não enxerga a sessão da outra. Remover uma conta pede confirmação numa caixa do Windows, fora da página.
+- Cada conta fica no seu próprio perfil do WebView2; uma não enxerga a sessão da outra. Remover uma conta pede confirmação numa caixa do Windows, fora da página (só a conta nova que nunca leu o QR code sai pelo **Voltar** sem perguntar).
 - Câmera, microfone e notificações são liberados apenas para o WhatsApp.
 - Não há telemetria. O app não lê nem envia o conteúdo das suas conversas. O desfoque e o tema são só CSS aplicado na tela.
 
