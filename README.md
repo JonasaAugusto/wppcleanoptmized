@@ -17,22 +17,46 @@ Não precisa de permissão de administrador: o app é instalado só para o seu u
 
 | Recurso | Como usar |
 |---|---|
+| **Várias contas** | Botão do WhatsApp com **+**, na cor de destaque do tema, embaixo na barra da esquerda (entre a galeria e a sua foto). Cada clique abre o QR code de mais uma conta, sem limite. As outras contas aparecem como fotos acima da sua, com o número de mensagens não lidas; clique para trocar, botão direito para remover. Cada conta tem a sua sessão separada, e o tema, o desfoque, os sons e o bloqueio valem para todas. |
+| **Sincronizar** | No menu **⋮** da lista de conversas (e nas configurações do app). Recarrega o WhatsApp Web da conta aberta de forma limpa, sem sair dela, para ele reconectar e receber do celular o que estiver faltando. Veja [o que ele resolve](#sincronizar-o-que-resolve-e-o-que-não-resolve). |
 | **Desfoque de privacidade** | Ícone de olho cortado na barra da esquerda, logo abaixo do Meta AI. Desfoque **nomes**, **mensagens** e **fotos**, em qualquer combinação. Ajuste a intensidade e escolha se passar o mouse revela o conteúdo. `Ctrl+Shift+X` liga/desliga tudo. |
 | **Tema com suas cores** | Ícone de paleta, embaixo na barra da esquerda. Escolha a cor de 11 áreas (fundo, balões enviado/recebido, textos, destaque, etc.) ou use um tema pronto (Grafite, Meia-noite, OLED, Lavanda). |
 | **Largura da lista de conversas** | Arraste a borda direita da lista. Um duplo clique na borda volta à largura padrão. |
 | **Tamanho do texto** | `Ctrl +`, `Ctrl −` e `Ctrl 0`. |
 | **Tudo fica salvo** | Tema, desfoque, largura da lista, zoom, tamanho e posição da janela voltam como você deixou. |
 | **Silenciar sons** | Sons de mensagem e toque de chamada podem ser desligados separadamente. O áudio das chamadas e as mensagens de voz continuam normais. |
-| **Modo apresentação** | `Ctrl+Shift+P` desfoca nomes, mensagens e fotos de uma vez, para compartilhar a tela. |
-| **Bloqueio com senha** | Bloqueie ao abrir, depois de X minutos sem usar o PC ou na hora com `Ctrl+Shift+L`. A senha fica só como hash PBKDF2-SHA256 (600 mil iterações) e é verificada fora da página. Depois de 3 erros, a espera para tentar de novo vai crescendo. Não bloqueia sozinho durante uma chamada. |
+| **Modo apresentação** | `Ctrl+Shift+P` desfoca nomes, mensagens e fotos de uma vez, para compartilhar a tela. Vale para todas as contas enquanto estiver ligado. |
+| **Bloqueio com senha** | Uma senha para o app inteiro: bloqueado, nenhuma conta aparece. Bloqueie ao abrir, depois de X minutos sem usar o PC ou na hora com `Ctrl+Shift+L`. A senha fica só como hash PBKDF2-SHA256 (600 mil iterações) e é verificada fora da página. Depois de 3 erros, a espera para tentar de novo vai crescendo. Não bloqueia sozinho durante uma chamada. |
 | **Exportar/importar tema** | Salve suas cores num `.json` e carregue em outro PC. |
 | **Largura por modo** | A lista de conversas lembra uma largura para a janela normal e outra para a maximizada. |
 | **Menos memória em segundo plano** | Na bandeja, ou com a janela aberta mas sem foco há 1 minuto, o app devolve memória ao Windows (alvo de memória baixo do WebView2). As mensagens e chamadas continuam chegando. |
 | **Atualização automática** | Ao abrir, o app procura uma versão nova e oferece instalar. Só aceita pacotes assinados. |
-| **Bandeja do sistema** | Fechar a janela deixa o app na bandeja, e as notificações continuam chegando. O ícone mostra quantas mensagens não lidas há. Clique com o botão direito para *Iniciar com o Windows* ou *Sair*. |
+| **Bandeja do sistema** | Fechar a janela deixa o app na bandeja, e as notificações continuam chegando. O ícone mostra quantas mensagens não lidas há, somando todas as contas. Clique com o botão direito para *Iniciar com o Windows* ou *Sair*. |
 | **Links** | Links externos abrem no seu navegador padrão. |
 
-As preferências ficam em `%APPDATA%\dev.local.whatsapplite\settings.json`.
+As preferências ficam em `%APPDATA%\dev.local.whatsapplite\settings.json` e a lista de contas em `accounts.json`, na mesma pasta.
+
+## Várias contas
+
+- **Separadas de verdade.** Cada conta extra usa o seu próprio perfil do WebView2 (`%LOCALAPPDATA%\dev.local.whatsapplite\EBWebView\WV2Profile_<id>`): cookies, IndexedDB, armazenamento local, cache e *service worker* ficam isolados. A conta principal continua no perfil de sempre, então quem atualiza não precisa escanear o QR de novo. Antes de abrir o WhatsApp numa conta nova, o app confere que o perfil separado foi mesmo criado; um WebView2 Runtime antigo demais (anterior ao 101) não separa perfis, e aí o app avisa e não abre a conta.
+- **Só uma na frente.** A conta em foco fica visível. As outras ficam escondidas e com o alvo de memória baixo do WebView2 (o mesmo modo da bandeja), mas rodando: **mensagens, notificações e chamadas continuam chegando em todas**. Clicar numa notificação traz a conta que a mostrou. O app não suspende as outras contas, porque suspender pararia as notificações.
+- **Custo de memória.** Os perfis dividem o processo do navegador, o da GPU e o de rede do WebView2, então uma conta extra custa basicamente o processo da página dela e o do *service worker*, não um navegador inteiro. Esse custo **ainda não foi medido** com várias contas. Como referência, medida com uma conta só (tabela abaixo): o processo da página do WhatsApp Web reserva cerca de 450 MB, e o app inteiro em segundo plano ficou entre 153 e 255 MB de RAM em uso.
+- **Ao abrir o app**, a conta que estava na frente abre primeiro e as outras sobem uma de cada vez, a cada 3 segundos.
+- **Remover uma conta** apaga a sessão dela só neste computador, depois de uma confirmação do Windows; as outras não mudam. Para o celular também tirar o computador da lista de aparelhos conectados, use antes ⋮ → Desconectar dentro da conta. A conta principal sai pelo próprio ⋮ → Desconectar.
+
+## Sincronizar: o que resolve e o que não resolve
+
+O histórico de conversas vem do celular e dos servidores do WhatsApp. Nenhum app de computador consegue buscá-lo por conta própria. O **Sincronizar** faz o que está ao alcance do app:
+
+1. cancela o registro do *service worker* do WhatsApp Web, para a versão atual dele ser instalada de novo;
+2. apaga só o cache HTTP do perfil daquela conta (arquivos do próprio WhatsApp Web, que são baixados de novo);
+3. recarrega a página, que reconecta e recebe do celular o que estiver faltando. Um aviso mostra "Sincronizando…" e depois "Conversas sincronizadas".
+
+Ele **não sai da conta** e não toca em cookies, IndexedDB, armazenamento local nem no Cache Storage, onde ficam a sessão e as mensagens. Age só na conta aberta; as outras não são recarregadas. Não roda com uma chamada aberta.
+
+**Resolve:** conversas que pararam de atualizar no computador, mensagens que chegaram no celular e não apareceram aqui, WhatsApp Web preso numa versão antiga.
+
+**Não resolve:** conversas desatualizadas **no próprio celular** (o app não tem acesso a ele: mantenha o WhatsApp do celular aberto e com internet) e mensagens antigas que o celular nunca enviou ao computador (role até o início da conversa e use o pedido do WhatsApp para buscar mensagens mais antigas no celular).
 
 ## Desempenho (medido, não estimado)
 
@@ -82,7 +106,7 @@ Cada item foi medido da mesma forma. Nenhum reduziu a memória além da variaç�
 ### Otimizações no código
 
 - **Sem Electron:** o Lite usa Tauri 2 + Rust com o WebView2 do sistema. O binário tem cerca de 5 MB, compilado com LTO, `opt-level = "s"`, `panic = "abort"` e símbolos removidos.
-- **Script injetado único**, em JS puro e sem framework (cerca de 30 KB). Usa um único `MutationObserver`, agrupado por quadro (`requestAnimationFrame`).
+- **Script injetado único**, em JS puro e sem framework (cerca de 55 KB). Usa um único `MutationObserver`, agrupado por quadro (`requestAnimationFrame`).
 - **Tema e desfoque só em CSS**, trocando variáveis no `<html>`. Nenhum elemento do WhatsApp é removido ou reescrito.
 - **Segundo plano:** escondida na bandeja, a webview fica invisível para o Chromium, com alvo de memória baixo. Com a janela aberta mas sem foco há 1 minuto, o alvo de memória também baixa, e volta ao normal assim que a janela recebe foco. Isso não acontece durante uma chamada nem enquanto algum áudio toca. O app não usa suspensão, para não perder mensagens e chamadas.
 - **Enxugada depois de abrir:** 30 s depois de abrir, o app pede uma vez ao Chromium para liberar o que só a carga inicial usou.
@@ -90,7 +114,7 @@ Cada item foi medido da mesma forma. Nenhum reduziu a memória além da variaç�
 
 ## Qualidade
 
-- 23 testes automatizados em Rust: regras de origem, permissões, preferências, hash de senha, espera após erros e alvo de memória.
+- 29 testes automatizados em Rust: regras de origem, permissões, preferências, lista de contas, hash de senha, espera após erros e alvo de memória.
 - **CI no GitHub Actions** a cada push: `cargo fmt --check`, `clippy -D warnings`, testes e checagem de sintaxe dos scripts injetados.
 - **Release** pelo workflow manual *Release*. Ele compila, assina e publica o instalador e o `latest.json` do atualizador. Precisa dos secrets `TAURI_SIGNING_PRIVATE_KEY` e `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
@@ -111,6 +135,7 @@ npm test         # testes do Rust
 ## Privacidade e segurança
 
 - O app só carrega `https://web.whatsapp.com`. Qualquer outro endereço abre no navegador.
+- Cada conta fica no seu próprio perfil do WebView2; uma não enxerga a sessão da outra. Remover uma conta pede confirmação numa caixa do Windows, fora da página.
 - Câmera, microfone e notificações são liberados apenas para o WhatsApp.
 - Não há telemetria. O app não lê nem envia o conteúdo das suas conversas. O desfoque e o tema são só CSS aplicado na tela.
 

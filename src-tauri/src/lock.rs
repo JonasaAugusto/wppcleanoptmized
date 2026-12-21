@@ -1,9 +1,10 @@
 //! Bloqueio com senha.
 //!
 //! A senha é verificada só aqui, no host: a página do WhatsApp nunca recebe a
-//! senha nem o hash, e não tem como desbloquear. Enquanto bloqueado, a janela
-//! principal fica escondida e só a janela local `lock` (HTML do próprio app,
-//! em `ui/lock.html`) aparece. Os comandos abaixo só respondem a essa janela.
+//! senha nem o hash, e não tem como desbloquear. Enquanto bloqueado, as janelas
+//! de todas as contas ficam escondidas e só a janela local `lock` (HTML do
+//! próprio app, em `ui/lock.html`) aparece. Os comandos abaixo só respondem a
+//! essa janela.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -43,7 +44,7 @@ impl LockState {
 
 // ------------------------------------------------------------------ cripto
 
-fn random_bytes<const N: usize>() -> [u8; N] {
+pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
     let mut buf = [0u8; N];
     // SAFETY: buffer válido; o RNG do sistema não precisa de handle.
     let status = unsafe { BCryptGenRandom(None, &mut buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
@@ -149,9 +150,11 @@ pub fn lock_now<R: Runtime>(app: &AppHandle<R>) {
     if let Ok(mut s) = app.state::<LockState>().0.lock() {
         s.locked = true;
     }
-    if let Some(main) = app.get_webview_window(crate::MAIN_WINDOW) {
-        let _ = main.hide();
-        crate::memory::set_background(&main, true);
+    for window in crate::accounts::windows(app) {
+        let _ = window.hide();
+    }
+    if let Some(active) = crate::accounts::active_window(app) {
+        crate::memory::set_background(&active, true);
     }
     match lock_window(app, "lock") {
         Ok(window) => show(&window),
@@ -170,7 +173,7 @@ pub fn open_settings<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// Mostra a tela de bloqueio (quando a janela principal for pedida bloqueada).
+/// Mostra a tela de bloqueio (quando a janela de uma conta for pedida bloqueada).
 pub fn show_lock_window<R: Runtime>(app: &AppHandle<R>) {
     if let Ok(window) = lock_window(app, "lock") {
         show(&window);
@@ -245,9 +248,9 @@ pub async fn unlock<R: Runtime>(window: WebviewWindow<R>, password: String) -> R
     *s = Inner::default();
     drop(s);
 
-    if let Some(main) = app.get_webview_window(crate::MAIN_WINDOW) {
-        crate::memory::set_background(&main, false);
-        show(&main);
+    if let Some(active) = crate::accounts::active_window(&app) {
+        crate::memory::set_background(&active, false);
+        show(&active);
     }
     let _ = window.close();
     Ok(())

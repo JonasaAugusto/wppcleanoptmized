@@ -18,6 +18,10 @@
 //! tira da RAM o que só a carga inicial usou. Scripts e a conexão continuam rodando nos dois casos, então
 //! mensagens e chamadas seguem chegando. Não se usa TrySuspend: ele pausaria
 //! os timers da página.
+//!
+//! Com várias contas, tudo isso vale para a conta em foco. As outras ficam
+//! "estacionadas" (`park`): escondidas e com alvo baixo o tempo todo, como na
+//! bandeja, e continuam recebendo mensagens e chamadas.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -53,7 +57,7 @@ pub fn target(hidden: bool, unfocused_for: Option<Duration>, in_call: bool) -> T
     }
 }
 
-/// Situação da janela principal, para o vigia decidir o alvo.
+/// Situação da janela da conta em foco, para o vigia decidir o alvo.
 #[derive(Default)]
 pub struct State {
     hidden: AtomicBool,
@@ -125,6 +129,23 @@ pub fn set_background<R: Runtime>(window: &WebviewWindow<R>, background: bool) {
     });
 }
 
+/// Conta fora de foco: escondida para o Chromium e com alvo de memória baixo.
+/// Não mexe no estado da conta em foco.
+pub fn park<R: Runtime>(window: &WebviewWindow<R>) {
+    let _ = window.with_webview(|platform| {
+        let controller = platform.controller();
+        // SAFETY: chamadas COM feitas na thread da própria webview.
+        let result = unsafe {
+            controller
+                .SetIsVisible(false)
+                .and_then(|()| apply(&controller, true))
+        };
+        if let Err(error) = result {
+            eprintln!("falha ao pôr a conta em segundo plano: {error}");
+        }
+    });
+}
+
 unsafe fn apply(controller: &ICoreWebView2Controller, low: bool) -> windows_core::Result<()> {
     unsafe {
         // Runtime antigo sem essa interface: segue sem o alvo de memória.
@@ -152,7 +173,7 @@ unsafe fn is_playing_audio(controller: &ICoreWebView2Controller) -> bool {
     }
 }
 
-/// Registra ganho ou perda de foco da janela principal. Ao ganhar foco, o
+/// Registra ganho ou perda de foco da janela da conta em foco. Ao ganhar foco, o
 /// alvo volta ao normal na hora, sem esperar o vigia.
 pub fn set_focused<R: Runtime>(app: &AppHandle<R>, focused: bool) {
     note_focus(&app.state::<State>(), focused);
@@ -179,7 +200,7 @@ fn refresh<R: Runtime>(app: &AppHandle<R>) {
         .webview_windows()
         .keys()
         .any(|label| label.starts_with("popup-"));
-    let Some(window) = app.get_webview_window(crate::MAIN_WINDOW) else {
+    let Some(window) = crate::accounts::active_window(app) else {
         return;
     };
     // Os eventos de foco não cobrem tudo: a janela pode nascer sem foco.
@@ -223,7 +244,7 @@ fn startup_trim<R: Runtime>(app: &AppHandle<R>) {
         .webview_windows()
         .keys()
         .any(|label| label.starts_with("popup-"));
-    let Some(window) = app.get_webview_window(crate::MAIN_WINDOW) else {
+    let Some(window) = crate::accounts::active_window(app) else {
         return;
     };
     // Já está no alvo baixo (escondida) ou há chamada: nada a fazer.

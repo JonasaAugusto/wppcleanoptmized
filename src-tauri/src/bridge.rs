@@ -1,10 +1,12 @@
-//! Canal entre a página e o host, e persistência do zoom.
+//! Canal entre a página e o host, e persistência do zoom. Cada conta tem a
+//! sua janela, e o host sabe de qual delas veio cada mensagem.
 //!
 //! A página envia um texto JSON `{ wl, data }` com `chrome.webview.postMessage`.
 //! Precisa ser texto: o handler do wry, registrado antes deste, falha com
 //! objetos, e a falha impede o WebView2 de chamar os handlers seguintes. O IPC
 //! do Tauri também recebe o texto, não o reconhece como comando e o ignora.
 
+use serde_json::json;
 use tauri::{AppHandle, Manager, Runtime, WebviewWindow, Wry};
 use webview2_com::{
     take_pwstr, Microsoft::Web::WebView2::Win32::*, WebMessageReceivedEventHandler,
@@ -12,14 +14,15 @@ use webview2_com::{
 };
 use windows_core::PWSTR;
 
-use crate::{lock, origin, settings, update};
+use crate::{accounts, lock, origin, settings, sync, update};
 
-/// Deve ser chamado logo após criar a janela principal, na thread principal.
+/// Deve ser chamado logo após criar a janela de uma conta, na thread principal.
 pub fn attach(window: &WebviewWindow<Wry>) -> tauri::Result<()> {
     let app = window.app_handle().clone();
+    let label = window.label().to_string();
     window.with_webview(move |platform| {
         // SAFETY: chamadas COM feitas na thread da própria webview.
-        if let Err(error) = unsafe { register(&platform.controller(), app) } {
+        if let Err(error) = unsafe { register(&platform.controller(), app, label) } {
             eprintln!("falha ao registrar o canal com a página: {error}");
         }
     })
@@ -28,6 +31,7 @@ pub fn attach(window: &WebviewWindow<Wry>) -> tauri::Result<()> {
 unsafe fn register(
     controller: &ICoreWebView2Controller,
     app: AppHandle,
+    label: String,
 ) -> windows_core::Result<()> {
     unsafe {
         let zoom = app.state::<settings::Store>().get().zoom;
@@ -65,7 +69,7 @@ unsafe fn register(
                     return Ok(());
                 }
                 let json = take_pwstr(json);
-                handle_message(&app, &json);
+                handle_message(&app, &label, &json);
                 Ok(())
             })),
             &mut token,
@@ -76,22 +80,55 @@ unsafe fn register(
 
 /// Mensagens que a página pode mandar. Qualquer script da página consegue
 /// mandá-las, então nenhuma delas faz algo perigoso: preferências são
-/// revalidadas, "lock" só bloqueia e a atualização só instala pacote assinado.
-fn handle_message(app: &AppHandle, json: &str) {
+/// revalidadas, "lock" só bloqueia, a atualização só instala pacote assinado,
+/// "sync" só recarrega a própria conta e remover uma conta pede confirmação
+/// numa caixa do Windows, fora da página.
+fn handle_message(app: &AppHandle, label: &str, json: &str) {
     if json.len() > settings::MAX_MESSAGE_LEN {
         return;
     }
     #[derive(serde::Deserialize)]
-    struct Kind {
+    struct Message {
         wl: String,
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        photo: String,
+        #[serde(default)]
+        on: bool,
     }
-    let Ok(Kind { wl }) = serde_json::from_str::<Kind>(json) else {
+    let Ok(Message { wl, id, photo, on }) = serde_json::from_str::<Message>(json) else {
         return;
     };
+    // Trocar, abrir e remover contas criam ou fecham janelas: de outra thread,
+    // pelo mesmo motivo do bloqueio abaixo.
+    let spawn = |task: fn(&AppHandle, &str), arg: String| {
+        let handle = app.clone();
+        std::thread::spawn(move || task(&handle, &arg));
+    };
     match wl.as_str() {
-        "settings" => app
-            .state::<settings::Store>()
-            .update(|current| current.merge_from_page(json)),
+        "settings" => {
+            app.state::<settings::Store>()
+                .update(|current| current.merge_from_page(json));
+            let data = app.state::<settings::Store>().get().for_page();
+            broadcast_except(app, label, json!({ "wl": "settings", "data": data }));
+        }
+        "ready" => page_ready(app, label),
+        "presenting" => {
+            app.state::<accounts::State>().set_presenting(on);
+            broadcast_except(app, label, json!({ "wl": "presenting", "on": on }));
+        }
+        "accountPhoto" => accounts::set_photo(app, label, &photo),
+        "addAccount" => spawn(|app, _| accounts::add(app), String::new()),
+        "switchAccount" => spawn(accounts::switch_to, id),
+        "removeAccount" => spawn(accounts::remove, id),
+        // Clique numa notificação: traz a conta que a mostrou.
+        "focus" => {
+            if let Some(own) = accounts::id_for_label(label) {
+                spawn(accounts::switch_to, own.to_string());
+            }
+        }
+        "sync" => sync::start(app, label),
         // Criar janela a partir da thread principal deixa a webview nova em
         // branco no Windows; de outra thread o Tauri despacha e ela carrega.
         "lock" => {
@@ -108,11 +145,41 @@ fn handle_message(app: &AppHandle, json: &str) {
     }
 }
 
-/// Envia um objeto JSON para a página (recebido em `chrome.webview` "message").
-pub fn post_to_page<R: Runtime>(app: &AppHandle<R>, message: serde_json::Value) {
-    let Some(window) = app.get_webview_window(crate::MAIN_WINDOW) else {
+/// A página (re)carregou: recebe o estado atual, que pode ter mudado depois
+/// de o script ser embutido na janela.
+fn page_ready(app: &AppHandle, label: &str) {
+    let Some(window) = app.get_webview_window(label) else {
         return;
     };
+    let data = app.state::<settings::Store>().get().for_page();
+    post_to(&window, json!({ "wl": "settings", "data": data }));
+    let on = app.state::<accounts::State>().presenting();
+    post_to(&window, json!({ "wl": "presenting", "on": on }));
+    accounts::post_list(&window);
+    if sync::finished(app, label) {
+        post_to(&window, json!({ "wl": "sync", "state": "reloaded" }));
+    }
+}
+
+/// Envia às outras contas (tema, desfoque e sons valem para todas).
+fn broadcast_except(app: &AppHandle, label: &str, message: serde_json::Value) {
+    for window in accounts::windows(app) {
+        if window.label() != label {
+            post_to(&window, message.clone());
+        }
+    }
+}
+
+/// Envia um objeto JSON para a página da conta em foco.
+pub fn post_to_page<R: Runtime>(app: &AppHandle<R>, message: serde_json::Value) {
+    if let Some(window) = accounts::active_window(app) {
+        post_to(&window, message);
+    }
+}
+
+/// Envia um objeto JSON para a página de uma janela (recebido em
+/// `chrome.webview` "message").
+pub fn post_to<R: Runtime>(window: &WebviewWindow<R>, message: serde_json::Value) {
     let text = message.to_string();
     let _ = window.with_webview(move |platform| {
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();

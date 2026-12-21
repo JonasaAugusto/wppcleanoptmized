@@ -1,5 +1,9 @@
 // Interface própria do WhatsApp Lite dentro da página: largura ajustável da
-// lista de conversas, desfoque de privacidade e editor de cores do tema.
+// lista de conversas, desfoque de privacidade, editor de cores do tema, fotos
+// das outras contas na barra de ícones e o "Sincronizar" do menu ⋮.
+//
+// Cada conta tem a sua janela com este mesmo script. O host repassa a todas
+// as mudanças de preferência feitas em qualquer uma.
 //
 // O host chama esta expressão com as preferências salvas. Mudanças voltam ao
 // host por chrome.webview.postMessage e são revalidadas lá (settings.rs).
@@ -27,6 +31,20 @@
     return nativePlay.apply(this, arguments);
   };
 
+  // Clicar numa notificação traz a conta que a mostrou, mesmo escondida na
+  // bandeja ou atrás de outra conta. Só acrescenta um ouvinte de clique.
+  const NativeNotification = window.Notification;
+  if (typeof NativeNotification === "function") {
+    try {
+      window.Notification = class Notification extends NativeNotification {
+        constructor(title, options) {
+          super(title, options);
+          this.addEventListener("click", () => send("focus"));
+        }
+      };
+    } catch (_) {}
+  }
+
   // ---------------------------------------------------------------- estado
   const HEX = /^#[0-9a-f]{6}$/i;
   const SLOTS = [
@@ -50,8 +68,9 @@
   ];
 
   const bool = (v, d) => (typeof v === "boolean" ? v : d);
-  const state = (() => {
-    const s = initial && typeof initial === "object" ? initial : {};
+  /** Preferências vindas do host, normalizadas. */
+  function readSettings(raw) {
+    const s = raw && typeof raw === "object" ? raw : {};
     const blur = s.blur || {};
     const theme = s.theme || {};
     const colors = {};
@@ -73,10 +92,20 @@
         revealOnHover: bool(blur.revealOnHover, true),
       },
     };
-  })();
+  }
+  const state = readSettings(initial);
 
   Object.assign(sound, state.sound);
   state.sound = sound;
+
+  /** Preferências mudadas em outra conta (ou atualizadas depois de recarregar). */
+  function adoptSettings(raw) {
+    const next = readSettings(raw);
+    Object.assign(sound, next.sound);
+    next.sound = sound;
+    Object.assign(state, next);
+    applyState();
+  }
   const appVersion = typeof initial?.appVersion === "string" ? initial.appVersion : "";
   // Modo apresentação: só nesta sessão, nunca salvo.
   let presenting = false;
@@ -93,9 +122,9 @@
       } catch (_) {}
     }, 250);
   }
-  function send(wl) {
+  function send(wl, extra) {
     try {
-      if (post) post(JSON.stringify({ wl }));
+      if (post) post(JSON.stringify({ ...extra, wl }));
     } catch (_) {}
   }
 
@@ -170,7 +199,38 @@
     .wl-presets { display: flex; flex-wrap: wrap; gap: 8px; }
     .wl-hint { margin-top: 14px; font-size: 12px; color: var(--WDS-content-deemphasized, #aaa); }
     .wl-kbd { font: 11px/1 ui-monospace, Consolas, monospace; padding: 2px 5px; border-radius: 4px; background: var(--WDS-surface-highlight, rgba(255,255,255,.1)); }
-    @media (prefers-reduced-motion: reduce) { .wl-backdrop, .wl-switch, .wl-switch::after, .wl-rail-btn { animation: none; transition: none; } }
+    .wl-text { margin: 0 0 10px; color: var(--WDS-content-deemphasized, #aaa); }
+    .wl-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+    .wl-btn.wl-primary { background: var(--WDS-accent, #21c063); color: #0a0a0a; font-weight: 600; }
+    .wl-btn.wl-primary:hover { background: var(--WDS-accent-emphasized, var(--WDS-accent, #21c063)); }
+
+    /* Contas: botão +WhatsApp na cor de destaque do tema e as fotos das outras contas. */
+    .wl-accounts { display: flex; flex-direction: column; align-items: center; gap: 6px; flex: none; }
+    .wl-acct-list { display: flex; flex-direction: column; align-items: center; gap: 6px; max-height: 40vh; overflow-y: auto; scrollbar-width: none; }
+    .wl-acct-list:empty { display: none; }
+    .wl-rail-btn.wl-add-wa, .wl-rail-btn.wl-add-wa:hover { color: var(--WDS-accent, #21c063); }
+    .wl-add-wa svg .wl-fill { fill: currentColor; stroke: none; }
+    .wl-add-wa svg .wl-plus-bg { fill: currentColor; stroke: var(--WDS-components-surface-nav-bar, #1d1f1f); stroke-width: 1.6; }
+    .wl-add-wa svg .wl-plus { stroke: var(--WDS-components-surface-nav-bar, #1d1f1f); stroke-width: 1.8; }
+    .wl-acct { position: relative; }
+    .wl-acct img, .wl-acct-n { width: 28px; height: 28px; border-radius: 50%; object-fit: cover; display: grid; place-items: center; }
+    .wl-acct-n { background: color-mix(in srgb, var(--WDS-accent, #21c063) 30%, transparent); color: var(--WDS-content-default, #fafafa);
+      font: 600 12px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+    .wl-acct-badge { position: absolute; top: 0; right: 0; min-width: 16px; height: 16px; padding: 0 4px; box-sizing: border-box; border-radius: 8px;
+      background: var(--WDS-accent, #21c063); color: #0a0a0a; font: 600 10px/16px "Segoe UI", system-ui, sans-serif; text-align: center;
+      box-shadow: 0 0 0 2px var(--WDS-components-surface-nav-bar, #1d1f1f); }
+    html[data-wl-blur~="photos"] .wl-acct img { ${BLUR_RULE} }
+    html[data-wl-hover] .wl-acct:hover img { filter: none !important; }
+
+    /* Sincronizar: ícone do item no menu ⋮ e indicador de progresso. */
+    .wl-sync-icon { fill: none !important; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .wl-menu-item { display: flex; align-items: center; gap: 14px; padding: 0 20px; height: 40px; cursor: pointer; list-style: none;
+      color: var(--WDS-content-default, #fafafa); font: 14.5px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+    .wl-menu-item:hover { background: var(--WDS-surface-highlight, rgba(255,255,255,.1)); }
+    .wl-menu-item svg { width: 20px; height: 20px; }
+    .wl-spin { width: 14px; height: 14px; flex: none; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: wl-rot .8s linear infinite; }
+    @keyframes wl-rot { to { transform: rotate(360deg) } }
+    @media (prefers-reduced-motion: reduce) { .wl-backdrop, .wl-switch, .wl-switch::after, .wl-rail-btn { animation: none; transition: none; } .wl-spin { animation-duration: 2.4s; } }
   `;
 
   function styleElement(id, text) {
@@ -258,7 +318,25 @@
     palette: ["M12 3a9 9 0 1 0 0 18c1.1 0 1.8-.8 1.8-1.8 0-.5-.2-.9-.5-1.2-.3-.3-.5-.8-.5-1.2 0-1 .8-1.8 1.8-1.8H17a4 4 0 0 0 4-4C21 6.6 17 3 12 3z", "M7.5 11.5h.01", "M10 7.5h.01", "M14.5 7.5h.01", "M17 11h.01"],
     close: ["M6 6l12 12", "M18 6L6 18"],
     reset: ["M4 4v5h5", "M4.5 9A8 8 0 1 1 4 13"],
+    // Duas setas em círculo.
+    sync: ["M20 11a8 8 0 0 0-14.3-4.9L4 8", "M4 3.5V8h4.5", "M4 13a8 8 0 0 0 14.3 4.9L20 16", "M20 20.5V16h-4.5"],
   };
+
+  /** Balão do WhatsApp com o fone, e um "+" no canto: abrir mais uma conta. */
+  function addAccountIcon() {
+    const svg = icon(["M11.6 3.6a8.2 8.2 0 0 0-7 12.4L3.4 20.4l4.5-1.2a8.2 8.2 0 0 0 11.8-5.3"]);
+    const part = (tag, attrs) => {
+      const el = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      svg.appendChild(el);
+    };
+    // Fone (o mesmo desenho do ícone de telefone, reduzido para dentro do balão).
+    part("path", { class: "wl-fill", transform: "translate(7.4 7.4) scale(.36)",
+      d: "M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z" });
+    part("circle", { class: "wl-plus-bg", cx: "18", cy: "6", r: "5" });
+    part("path", { class: "wl-plus", d: "M18 3.6v4.8M15.6 6h4.8" });
+    return svg;
+  }
 
   function h(tag, props, ...children) {
     const el = document.createElement(tag);
@@ -285,6 +363,87 @@
   function railButton(id, label, paths, onClick) {
     const btn = h("button", { type: "button", class: "wl-rail-btn", title: label, "aria-label": label, onclick: onClick }, icon(paths));
     return h("div", { class: "wl-rail-item", "data-wl-rail": id }, btn);
+  }
+
+  // ------------------------------------------------------------- contas
+  // O host manda a lista de contas; esta janela é a `self`. As fotos das
+  // outras ficam entre a galeria e a foto de perfil desta conta.
+  let accounts = { self: "", list: [] };
+  let photoSent = "";
+
+  function readAccounts(d) {
+    const list = Array.isArray(d.list) ? d.list : [];
+    return {
+      self: String(d.self || ""),
+      list: list.map((a) => ({
+        id: String(a.id || ""),
+        n: Number(a.n) || 0,
+        photo: typeof a.photo === "string" && a.photo.startsWith("https://") ? a.photo : "",
+        unread: Math.max(0, Number(a.unread) || 0),
+      })),
+    };
+  }
+
+  const unreadText = (n) => (n === 1 ? "1 não lida" : n + " não lidas");
+
+  /** Item da barra que tem a foto de perfil desta conta (o último do rodapé). */
+  function profileItem(footer) {
+    const items = [...footer.querySelectorAll('button, [role="button"]')].filter((b) => !b.closest("[data-wl-rail]"));
+    const last = items[items.length - 1];
+    if (!last) return null;
+    // Sobe até ficar ao lado do nosso botão de paleta, que já está na lista.
+    const palette = footer.querySelector('[data-wl-rail="settings"]');
+    if (palette && palette.parentElement) {
+      let item = last;
+      while (item.parentElement && item.parentElement !== palette.parentElement) item = item.parentElement;
+      if (item.parentElement) return item;
+    }
+    return railItem(last);
+  }
+
+  function ensureAccounts() {
+    const footer = document.querySelector('[data-testid="navbar-footer-section"]');
+    if (!footer) return;
+    const profile = profileItem(footer);
+    const img = profile && profile.querySelector("img");
+    const src = (img && (img.currentSrc || img.src)) || "";
+    if (src.startsWith("https://") && src !== photoSent) {
+      photoSent = src;
+      send("accountPhoto", { photo: src });
+    }
+    if (!profile || document.querySelector('[data-wl-rail="accounts"]')) return;
+    const add = h("button", { type: "button", class: "wl-rail-btn wl-add-wa", title: "Adicionar outra conta do WhatsApp", "aria-label": "Adicionar outra conta do WhatsApp",
+      onclick: () => send("addAccount") }, addAccountIcon());
+    profile.before(h("div", { class: "wl-accounts", "data-wl-rail": "accounts" }, h("div", { class: "wl-rail-item" }, add), h("div", { class: "wl-acct-list" })));
+    renderAccounts();
+  }
+
+  function renderAccounts() {
+    const box = document.querySelector('[data-wl-rail="accounts"] .wl-acct-list');
+    if (!box) return;
+    box.replaceChildren(...accounts.list.filter((a) => a.id !== accounts.self).map((a) => {
+      const label = "Conta " + a.n + (a.unread ? ": " + unreadText(a.unread) : "");
+      const number = h("span", { class: "wl-acct-n", "aria-hidden": "true" }, String(a.n));
+      const pic = a.photo ? h("img", { src: a.photo, alt: "", draggable: "false", referrerpolicy: "no-referrer", onerror: () => pic.replaceWith(number) }) : number;
+      const btn = h("button", { type: "button", class: "wl-rail-btn wl-acct", title: label + "\nClique para abrir. Botão direito: opções.", "aria-label": label,
+        onclick: () => send("switchAccount", { id: a.id }),
+        oncontextmenu: (e) => { e.preventDefault(); openAccountDialog(a); } },
+        pic, a.unread ? h("span", { class: "wl-acct-badge", "aria-hidden": "true" }, a.unread > 99 ? "99+" : String(a.unread)) : null);
+      return h("div", { class: "wl-rail-item" }, btn);
+    }));
+  }
+
+  function openAccountDialog(a) {
+    const isSelf = a.id === accounts.self;
+    const main = a.id === "main";
+    showDialog("Conta " + a.n, [
+      h("p", { class: "wl-text" }, main
+        ? "Conta principal. Para sair dela, use ⋮ > Desconectar dentro da própria conta."
+        : "Remover apaga a sessão desta conta neste computador; as outras contas não mudam. Para o celular também tirar este computador da lista de aparelhos conectados, antes use ⋮ > Desconectar dentro da conta."),
+      h("div", { class: "wl-actions" },
+        main ? null : h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); send("removeAccount", { id: a.id }); } }, "Remover deste computador"),
+        isSelf ? null : h("button", { type: "button", class: "wl-btn wl-primary", onclick: () => { closeDialog(); send("switchAccount", { id: a.id }); } }, "Abrir")),
+    ]);
   }
 
   function ensureRail() {
@@ -483,6 +642,18 @@
       h("div", { class: "wl-section" }, "Aparência"),
       enabledRow,
       editor,
+      h("div", { class: "wl-section" }, "Contas"),
+      ...accounts.list.map((a) => h("div", { class: "wl-row" },
+        h("span", { class: "wl-label" }, "Conta " + a.n + (a.id === accounts.self ? " (esta)" : ""),
+          h("small", {}, [a.id === "main" ? "Principal" : "", a.unread ? unreadText(a.unread) : ""].filter(Boolean).join(" · ") || null)),
+        a.id === accounts.self ? null : h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); send("switchAccount", { id: a.id }); } }, "Abrir"),
+        a.id === "main" ? null : h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); send("removeAccount", { id: a.id }); } }, "Remover"))),
+      h("div", { class: "wl-row" },
+        h("span", { class: "wl-label" }, "Adicionar conta", h("small", {}, "Mais um WhatsApp, com sessão separada. Também no botão + da barra de ícones.")),
+        h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); send("addAccount"); } }, "Adicionar")),
+      h("div", { class: "wl-row" },
+        h("span", { class: "wl-label" }, "Sincronizar conversas", h("small", {}, "Recarrega esta conta sem sair dela. Também no menu ⋮ da lista de conversas.")),
+        h("button", { type: "button", class: "wl-btn", onclick: openSyncDialog }, "Sincronizar")),
       h("div", { class: "wl-section" }, "Janela"),
       h("div", { class: "wl-row" },
         h("span", { class: "wl-label" }, "Largura da lista de conversas", h("small", {}, "Arraste a borda direita da lista. Duplo clique na borda volta ao padrão.")),
@@ -529,10 +700,171 @@
   });
 
   // ---------------------------------------- recursos chamados acima
+  // Vale para todas as contas: trocar de conta durante a apresentação não
+  // pode mostrar nada sem desfoque.
   function togglePresenting() {
     presenting = !presenting;
     applyState();
+    send("presenting", { on: presenting });
     toast(presenting ? "Modo apresentação ligado: tudo desfocado (Ctrl+Shift+P desliga)" : "Modo apresentação desligado");
+  }
+
+  // ------------------------------------------------- Sincronizar (menu ⋮)
+  // O menu ⋮ da lista de conversas é do WhatsApp (React). Ao abri-lo, o item
+  // "Sincronizar" entra como cópia visual de um item nativo, sem os ouvintes
+  // dele. Se o WhatsApp mudar o menu, o item some, mas continua nas
+  // configurações do WhatsApp Lite.
+  let menuWatch = null;
+  const MENU_LABEL = /^(menu|mais opções|more options)$/i;
+
+  function isListMenuButton(btn) {
+    if (btn.closest('#main, #pane-side, [data-wl-rail], .wl-backdrop, [data-testid="navbar-primary-section"], [data-testid="navbar-footer-section"]')) return false;
+    // Na faixa da lista de conversas (o cabeçalho "WhatsApp" fica acima dela).
+    const pane = document.querySelector("[data-wl-pane]");
+    if (pane) {
+      const p = pane.getBoundingClientRect();
+      const r = btn.getBoundingClientRect();
+      if (r.left < p.left - 1 || r.right > p.right + 1) return false;
+    }
+    const label = (btn.getAttribute("aria-label") || btn.getAttribute("title") || "").trim();
+    const iconEl = btn.querySelector("[data-icon]");
+    const iconName = (iconEl && iconEl.getAttribute("data-icon")) || "";
+    return MENU_LABEL.test(label) || /^(menu|more|kebab)/i.test(iconName);
+  }
+
+  function watchMenu(e) {
+    const btn = e.target instanceof Element && e.target.closest('button, [role="button"]');
+    if (!btn || !isListMenuButton(btn)) return;
+    const idle = !menuWatch;
+    menuWatch = { button: btn, until: performance.now() + 2000 };
+    // O menu abre com animação: confere a cada quadro até achá-lo no lugar.
+    if (idle) requestAnimationFrame(function loop() { injectSyncItem(); if (menuWatch) requestAnimationFrame(loop); });
+  }
+  document.addEventListener("mousedown", watchMenu, true);
+  document.addEventListener("click", watchMenu, true);
+  document.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") watchMenu(e); }, true);
+
+  /** Lista do menu que acabou de abrir junto ao botão ⋮. */
+  function findMenu(button) {
+    const b = button.getBoundingClientRect();
+    for (const list of document.querySelectorAll('[role="application"] ul, ul[role="menu"], [role="menu"]')) {
+      if (list.closest("[data-wl-rail], .wl-backdrop") || list.querySelectorAll("li, [role='menuitem']").length < 2) continue;
+      const r = list.getBoundingClientRect();
+      if (r.width < 1 || r.top < b.top - 8 || r.top > b.bottom + 80) continue;
+      if (r.right < b.left - 360 || r.left > b.right + 360) continue;
+      return list;
+    }
+    return null;
+  }
+
+  function injectSyncItem() {
+    if (!menuWatch) return;
+    if (performance.now() > menuWatch.until) { menuWatch = null; return; }
+    const menu = findMenu(menuWatch.button);
+    if (!menu) return;
+    const button = menuWatch.button;
+    menuWatch = null;
+    if (menu.querySelector("[data-wl-sync]")) return;
+    const items = menu.querySelectorAll("li, [role='menuitem']");
+    const ref = items[items.length - 1];
+    const item = cloneMenuItem(ref) || h("li", { class: "wl-menu-item", role: "button", tabindex: "-1" }, syncIcon(), "Sincronizar");
+    item.setAttribute("data-wl-sync", "");
+    const choose = (e) => {
+      e.preventDefault(); e.stopPropagation();
+      closeMenu(menu, button);
+      openSyncDialog();
+    };
+    item.addEventListener("click", choose, true);
+    item.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") choose(e); }, true);
+    // Antes do último item (em geral "Desconectar").
+    ref.before(item);
+  }
+
+  function syncIcon() {
+    const svg = icon(ICONS.sync);
+    svg.setAttribute("class", "wl-sync-icon");
+    return svg;
+  }
+
+  /** Copia a aparência de um item nativo: classes e estrutura, sem os ouvintes. */
+  function cloneMenuItem(ref) {
+    if (!ref) return null;
+    const item = ref.cloneNode(true);
+    for (const el of [item, ...item.querySelectorAll("*")]) {
+      for (const attr of ["id", "data-testid", "aria-label", "title", "aria-selected", "aria-checked", "data-icon"]) el.removeAttribute(attr);
+    }
+    const walker = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
+    const texts = [];
+    while (walker.nextNode()) if (walker.currentNode.nodeValue.trim()) texts.push(walker.currentNode);
+    if (!texts.length) return null;
+    texts[0].nodeValue = "Sincronizar";
+    for (const t of texts.slice(1)) t.nodeValue = "";
+    const native = item.querySelector("svg");
+    if (native) {
+      const svg = syncIcon();
+      for (const attr of ["width", "height"]) if (native.getAttribute(attr)) svg.setAttribute(attr, native.getAttribute(attr));
+      svg.setAttribute("class", ((native.getAttribute("class") || "") + " wl-sync-icon").trim());
+      native.replaceWith(svg);
+    }
+    return item;
+  }
+
+  function closeMenu(menu, button) {
+    const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
+    menu.dispatchEvent(new KeyboardEvent("keydown", esc));
+    setTimeout(() => {
+      if (menu.isConnected && button.isConnected) button.click();
+    }, 60);
+  }
+
+  function openSyncDialog() {
+    showDialog("Sincronizar conversas", [
+      h("p", { class: "wl-text" }, "Recarrega o WhatsApp Web desta conta de forma limpa: ele reconecta ao celular e aos servidores do WhatsApp e recebe o que estiver faltando. Você continua conectado e nada é apagado das conversas."),
+      h("p", { class: "wl-text" }, "Deixe o WhatsApp do celular aberto e com internet enquanto sincroniza. Conversas desatualizadas no próprio celular não mudam por aqui. Mensagens antigas de uma conversa: role até o início dela e peça ao celular."),
+      h("div", { class: "wl-actions" },
+        h("button", { type: "button", class: "wl-btn", onclick: closeDialog }, "Cancelar"),
+        h("button", { type: "button", class: "wl-btn wl-primary", onclick: startSync }, "Sincronizar")),
+    ]);
+  }
+
+  function busyToast(text) {
+    toast(h("span", { style: "display:flex;align-items:center;gap:10px" }, h("span", { class: "wl-spin", "aria-hidden": "true" }), text), null, 0);
+  }
+
+  let syncTimer = 0;
+  async function startSync() {
+    closeDialog();
+    busyToast("Sincronizando…");
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => toast("Não foi possível sincronizar agora. Tente de novo."), 15000);
+    // Só o registro do service worker sai (a versão atual do WhatsApp Web se
+    // instala de novo ao recarregar). Sessão, mensagens e caches da página
+    // ficam onde estão.
+    try {
+      const sw = navigator.serviceWorker;
+      const regs = sw ? await Promise.race([sw.getRegistrations(), new Promise((r) => setTimeout(() => r([]), 3000))]) : [];
+      await Promise.race([Promise.all(regs.map((r) => r.unregister())), new Promise((r) => setTimeout(r, 3000))]);
+    } catch (_) {}
+    send("sync");
+  }
+
+  // Depois de recarregar: espera a lista de conversas aparecer e o WhatsApp
+  // terminar a barra de "carregando conversas".
+  function watchSyncDone() {
+    busyToast("Sincronizando conversas…");
+    const started = performance.now();
+    let readySince = 0;
+    const timer = setInterval(() => {
+      const ready = document.getElementById("pane-side") && !document.querySelector("progress");
+      readySince = ready ? readySince || performance.now() : 0;
+      if (readySince && performance.now() - readySince > 1500) {
+        clearInterval(timer);
+        toast("Conversas sincronizadas.");
+      } else if (performance.now() - started > 120000) {
+        clearInterval(timer);
+        toast("Recarregado. O WhatsApp ainda está trazendo conversas do celular; deixe-o conectado.", null, 8000);
+      }
+    }, 500);
   }
 
   let toastEl = null;
@@ -578,11 +910,23 @@
     input.click();
   }
 
-  // Mensagens do host (atualizações).
+  // Mensagens do host: preferências, contas, sincronização e atualizações.
   if (webview) {
     webview.addEventListener("message", (e) => {
       const d = e.data;
-      if (!d || d.wl !== "update") return;
+      if (!d || typeof d.wl !== "string") return;
+      if (d.wl === "settings") return adoptSettings(d.data);
+      if (d.wl === "presenting") {
+        if (presenting !== !!d.on) { presenting = !!d.on; applyState(); }
+        return;
+      }
+      if (d.wl === "accounts") { accounts = readAccounts(d); renderAccounts(); return; }
+      if (d.wl === "sync") {
+        if (d.state === "reloaded") watchSyncDone();
+        else if (d.state === "busy") { clearTimeout(syncTimer); toast("Termine a chamada antes de sincronizar."); }
+        return;
+      }
+      if (d.wl !== "update") return;
       if (d.state === "available") {
         const btn = h("button", { type: "button", class: "wl-btn", onclick: () => { send("installUpdate"); toast("Baixando a atualização…", null, 0); } }, "Instalar agora");
         toast("Atualização " + String(d.version || "") + " disponível.", btn, 0);
@@ -598,6 +942,8 @@
   function tick() {
     scheduled = false;
     ensureRail();
+    ensureAccounts();
+    injectSyncItem();
     markPane();
     syncRail();
     ensureResizer();
@@ -606,6 +952,9 @@
   function start() {
     applyState();
     tick();
+    // Pede o estado atual: depois de recarregar, o embutido no script pode
+    // estar velho (preferências mudadas, outras contas).
+    send("ready");
     new MutationObserver(() => {
       if (!scheduled) { scheduled = true; requestAnimationFrame(tick); }
     }).observe(document.body, { childList: true, subtree: true });

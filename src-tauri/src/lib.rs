@@ -1,9 +1,10 @@
-//! Wrapper do WhatsApp Web: janela, bandeja, notificações e CSS.
+//! Wrapper do WhatsApp Web: janelas das contas, bandeja, notificações e CSS.
 //!
 //! A página é remota e nenhuma capability é declarada em `tauri.conf.json`, então
 //! ela não tem permissão para chamar nenhum comando IPC do Tauri. Os comandos
 //! de `lock` só servem à janela local de bloqueio e conferem o rótulo dela.
 
+mod accounts;
 mod badge;
 mod bridge;
 mod lock;
@@ -11,10 +12,11 @@ mod memory;
 mod origin;
 mod permissions;
 mod settings;
+mod sync;
 mod unread;
 mod update;
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tauri::{
     image::Image,
@@ -28,16 +30,13 @@ use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 use origin::Destination;
 
-const APP_NAME: &str = "WhatsApp Lite";
+pub(crate) const APP_NAME: &str = "WhatsApp Lite";
+/// Janela da conta principal; as extras usam `conta-<id>` (accounts.rs).
 pub(crate) const MAIN_WINDOW: &str = "main";
 const TRAY_ID: &str = "tray";
 const UPSELL_SCRIPT: &str = include_str!("inject/upsell.js");
 /// Expressão `(function (initial) {...})`, chamada com as preferências salvas.
 const UI_SCRIPT: &str = include_str!("inject/ui.js");
-
-/// Última contagem de não lidas lida do título.
-#[derive(Default)]
-struct UnreadCount(AtomicU32);
 
 /// A visibilidade fica de fora: fechar manda para a bandeja, e a próxima
 /// execução não deve nascer escondida por causa disso.
@@ -54,7 +53,7 @@ pub fn run() {
         .plugin(
             tauri_plugin_window_state::Builder::new()
                 .with_state_flags(saved_state())
-                .with_filter(|label| label == MAIN_WINDOW)
+                .with_filter(|label| accounts::id_for_label(label).is_some())
                 .build(),
         )
         .plugin(tauri_plugin_autostart::init(
@@ -62,8 +61,8 @@ pub fn run() {
             None,
         ))
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(UnreadCount::default())
         .manage(lock::LockState::default())
+        .manage(sync::Pending::default())
         .manage(update::Pending::default())
         .manage(memory::State::default())
         .invoke_handler(tauri::generate_handler![
@@ -74,19 +73,21 @@ pub fn run() {
             lock::close_lock_settings,
         ])
         .setup(|app| {
-            let path = app
-                .path()
-                .app_config_dir()
-                .ok()
-                .map(|dir| dir.join("settings.json"));
+            let config = app.path().app_config_dir().ok();
+            let path = config.as_ref().map(|dir| dir.join("settings.json"));
             app.manage(settings::Store::load(path));
+            let path = config.as_ref().map(|dir| dir.join("accounts.json"));
+            app.manage(accounts::State::load(path));
             let lock_settings = app.state::<settings::Store>().get().lock;
             let start_locked = lock_settings.on_start && lock_settings.has_password();
             create_tray(app.handle())?;
-            create_main_window(app.handle(), !start_locked)?;
+            // A conta que estava na frente abre agora; as outras logo depois.
+            let active = app.state::<accounts::State>().active();
+            create_account_window(app.handle(), &active, !start_locked)?;
             if start_locked {
                 lock::lock_now(app.handle());
             }
+            accounts::open_others_later(app.handle());
             lock::start_idle_watch(app.handle().clone());
             memory::start_watch(app.handle().clone());
             update::check_later(app.handle());
@@ -103,27 +104,35 @@ pub fn run() {
                 }
                 return;
             }
-            if window.label() != MAIN_WINDOW {
+            let Some(id) = accounts::id_for_label(window.label()) else {
                 return;
-            }
+            };
+            let app = window.app_handle();
+            // Só a conta da frente conta para foco e memória; as outras ficam
+            // escondidas no alvo de memória baixo (accounts.rs).
+            let active = app.state::<accounts::State>().active() == id;
             match event {
                 // Fechar esconde na bandeja para as notificações continuarem.
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     let _ = window.hide();
-                    if let Some(main) = window.app_handle().get_webview_window(MAIN_WINDOW) {
-                        memory::set_background(&main, true);
+                    if let Some(webview) = app.get_webview_window(window.label()) {
+                        if active {
+                            memory::set_background(&webview, true);
+                        } else {
+                            memory::park(&webview);
+                        }
                     }
-                    if let Err(error) = window.app_handle().save_window_state(saved_state()) {
+                    if let Err(error) = app.save_window_state(saved_state()) {
                         eprintln!("falha ao salvar o estado da janela: {error}");
                     }
                 }
                 // O Windows descarta o overlay quando o botão da barra é recriado.
-                WindowEvent::Focused(true) => {
-                    apply_overlay(window.app_handle());
-                    memory::set_focused(window.app_handle(), true);
+                WindowEvent::Focused(true) if active => {
+                    apply_overlay(app);
+                    memory::set_focused(app, true);
                 }
-                WindowEvent::Focused(false) => memory::set_focused(window.app_handle(), false),
+                WindowEvent::Focused(false) if active => memory::set_focused(app, false),
                 _ => {}
             }
         })
@@ -131,33 +140,60 @@ pub fn run() {
         .expect("falha ao iniciar o WhatsApp Lite");
 }
 
-fn create_main_window(app: &AppHandle, visible: bool) -> tauri::Result<()> {
-    let url: Url = origin::WHATSAPP_URL.parse().expect("URL fixa válida");
+/// Janela de uma conta. A principal usa o perfil padrão do WebView2; uma
+/// extra usa o próprio perfil e só abre o WhatsApp depois de conferir que ele
+/// está mesmo separado (accounts.rs).
+pub(crate) fn create_account_window(
+    app: &AppHandle,
+    id: &str,
+    visible: bool,
+) -> tauri::Result<WebviewWindow> {
+    let profile = accounts::profile_for(id);
+    let start = if profile.is_some() {
+        "about:blank"
+    } else {
+        origin::WHATSAPP_URL
+    };
+    let url: Url = start.parse().expect("URL fixa válida");
     let popup_app = app.clone();
 
-    let window = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::External(url))
-        .title(APP_NAME)
-        .inner_size(1100.0, 760.0)
-        .min_inner_size(500.0, 420.0)
-        .center()
-        .visible(visible)
-        .initialization_script(UPSELL_SCRIPT)
-        .initialization_script(ui_script(app))
-        // Sem isto o Tauri intercepta arrastar-e-soltar e anexar arquivos falha.
-        .disable_drag_drop_handler()
-        .zoom_hotkeys_enabled(true)
-        .on_navigation(handle_navigation)
-        .on_new_window(move |url, features| handle_new_window(&popup_app, url, features))
-        .on_document_title_changed(|window, title| {
-            set_unread(window.app_handle(), unread::parse_unread(&title));
-        })
-        .build()?;
+    let mut builder =
+        WebviewWindowBuilder::new(app, accounts::label_for(id), WebviewUrl::External(url))
+            .title(APP_NAME)
+            .inner_size(1100.0, 760.0)
+            .min_inner_size(500.0, 420.0)
+            .center()
+            .visible(visible)
+            .initialization_script(UPSELL_SCRIPT)
+            .initialization_script(ui_script(app))
+            // Sem isto o Tauri intercepta arrastar-e-soltar e anexar arquivos falha.
+            .disable_drag_drop_handler()
+            .zoom_hotkeys_enabled(true)
+            .on_navigation(handle_navigation)
+            .on_new_window(move |url, features| {
+                handle_new_window(&popup_app, url, features, profile)
+            })
+            .on_document_title_changed(|window, title| {
+                set_unread(
+                    window.app_handle(),
+                    window.label(),
+                    unread::parse_unread(&title),
+                );
+            });
+    if let Some(profile) = profile {
+        builder = builder.profile_identifier(profile);
+    }
+    let window = builder.build()?;
 
     // Registrado antes de o laço de eventos voltar a rodar, ou seja, antes de
     // qualquer pedido de permissão da página poder ser entregue.
     permissions::attach(&window)?;
     memory::tune(&window)?;
-    bridge::attach(&window)
+    bridge::attach(&window)?;
+    if profile.is_some() {
+        accounts::open_when_isolated(&window, id)?;
+    }
+    Ok(window)
 }
 
 /// O estado inicial vai embutido no script, então a interface já nasce com as
@@ -194,14 +230,16 @@ fn handle_navigation(url: &Url) -> bool {
 }
 
 /// Links externos vão para o navegador. Janelas do próprio WhatsApp são criadas
-/// com as mesmas regras de navegação e permissão da principal.
+/// com as mesmas regras de navegação e permissão da principal, e no mesmo
+/// perfil da conta que as abriu.
 fn handle_new_window(
     app: &AppHandle,
     url: Url,
     features: NewWindowFeatures,
+    profile: Option<[u8; 16]>,
 ) -> NewWindowResponse<Wry> {
     match origin::destination(&url) {
-        Destination::Internal => match create_popup(app, features) {
+        Destination::Internal => match create_popup(app, features, profile) {
             Ok(window) => NewWindowResponse::Create { window },
             Err(error) => {
                 eprintln!("falha ao criar janela secundária: {error}");
@@ -216,35 +254,43 @@ fn handle_new_window(
     }
 }
 
-fn create_popup(app: &AppHandle, features: NewWindowFeatures) -> tauri::Result<WebviewWindow> {
+fn create_popup(
+    app: &AppHandle,
+    features: NewWindowFeatures,
+    profile: Option<[u8; 16]>,
+) -> tauri::Result<WebviewWindow> {
     static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
     let label = format!("popup-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
     let blank: Url = "about:blank".parse().expect("URL fixa válida");
     let popup_app = app.clone();
 
-    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::External(blank))
+    let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(blank))
         .window_features(features)
         .title(APP_NAME)
         .disable_drag_drop_handler()
         .on_navigation(handle_navigation)
-        .on_new_window(move |url, features| handle_new_window(&popup_app, url, features))
+        .on_new_window(move |url, features| handle_new_window(&popup_app, url, features, profile))
         .on_document_title_changed(|window, title| {
             let _ = window.set_title(&title);
-        })
-        .build()?;
+        });
+    if let Some(profile) = profile {
+        builder = builder.profile_identifier(profile);
+    }
+    let window = builder.build()?;
 
     permissions::attach(&window)?;
     permissions::close_with_page(&window)?;
     Ok(window)
 }
 
-fn show_main(app: &AppHandle) {
+/// Mostra a conta em foco (ou a tela de bloqueio).
+pub(crate) fn show_main(app: &AppHandle) {
     if app.state::<lock::LockState>().is_locked() {
         let app = app.clone();
         std::thread::spawn(move || lock::show_lock_window(&app));
         return;
     }
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+    if let Some(window) = accounts::active_window(app) {
         memory::set_background(&window, false);
         let _ = window.show();
         let _ = window.unminimize();
@@ -253,14 +299,28 @@ fn show_main(app: &AppHandle) {
     }
 }
 
-fn set_unread(app: &AppHandle, count: u32) {
-    if app.state::<UnreadCount>().0.swap(count, Ordering::SeqCst) == count {
+/// Contagem de uma conta, lida do título da página dela. A bandeja e a barra
+/// de tarefas mostram a soma de todas as contas.
+fn set_unread(app: &AppHandle, label: &str, count: u32) {
+    let Some(id) = accounts::id_for_label(label) else {
+        return;
+    };
+    if !app.state::<accounts::State>().set_unread(id, count) {
         return;
     }
     if cfg!(debug_assertions) {
-        eprintln!("[não lidas] {count}");
+        eprintln!("[não lidas] {label}: {count}");
     }
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.set_title(&unread::window_title(APP_NAME, count));
+    }
+    refresh_unread(app);
+    accounts::broadcast(app);
+}
 
+/// Atualiza a bandeja e o overlay com o total de não lidas.
+pub(crate) fn refresh_unread(app: &AppHandle) {
+    let count = app.state::<accounts::State>().total_unread();
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let result = tray
             .set_tooltip(Some(unread::tooltip(APP_NAME, count)))
@@ -268,9 +328,6 @@ fn set_unread(app: &AppHandle, count: u32) {
         if let Err(error) = result {
             eprintln!("falha ao atualizar a bandeja: {error}");
         }
-    }
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-        let _ = window.set_title(&unread::window_title(APP_NAME, count));
     }
     apply_overlay(app);
 }
@@ -286,10 +343,10 @@ fn tray_icon(app: &AppHandle, count: u32) -> Option<Image<'static>> {
 }
 
 fn apply_overlay(app: &AppHandle) {
-    let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
+    let Some(window) = accounts::active_window(app) else {
         return;
     };
-    let icon = match app.state::<UnreadCount>().0.load(Ordering::SeqCst) {
+    let icon = match app.state::<accounts::State>().total_unread() {
         0 => None,
         n => {
             let (rgba, width, height) = badge::overlay(n);

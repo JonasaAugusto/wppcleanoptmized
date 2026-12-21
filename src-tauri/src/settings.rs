@@ -229,7 +229,7 @@ impl Store {
         }
         *current = next;
         if let Some(path) = &self.path {
-            if let Err(error) = write_file(path, &current) {
+            if let Err(error) = write_file(path, &*current) {
                 eprintln!("falha ao salvar as preferências: {error}");
             }
         }
@@ -252,11 +252,11 @@ fn read_file(path: &Path) -> Settings {
 }
 
 /// Grava num arquivo temporário e troca de nome, para nunca deixar meio arquivo.
-fn write_file(path: &Path, settings: &Settings) -> std::io::Result<()> {
+pub(crate) fn write_file<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let text = serde_json::to_string_pretty(settings).map_err(std::io::Error::other)?;
+    let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
     let temp = path.with_extension("json.tmp");
     fs::write(&temp, text)?;
     fs::rename(&temp, path)
