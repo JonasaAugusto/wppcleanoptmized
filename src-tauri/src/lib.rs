@@ -5,12 +5,17 @@
 //! de `lock` só servem à janela local de bloqueio e conferem o rótulo dela.
 
 mod accounts;
+mod ask;
 mod badge;
 mod bridge;
+mod download_name;
+mod downloads;
 mod lock;
 mod memory;
+mod native;
 mod origin;
 mod permissions;
+mod prompt;
 mod settings;
 mod sync;
 mod unread;
@@ -65,6 +70,8 @@ pub fn run() {
         .manage(sync::Pending::default())
         .manage(update::Pending::default())
         .manage(memory::State::default())
+        .manage(prompt::State::default())
+        .manage(downloads::Shared::default())
         .invoke_handler(tauri::generate_handler![
             lock::lock_info,
             lock::unlock,
@@ -133,6 +140,12 @@ pub fn run() {
                     memory::set_focused(app, true);
                 }
                 WindowEvent::Focused(false) if active => memory::set_focused(app, false),
+                // Conta removida (ou app saindo): nada fica esperando resposta
+                // de uma página que não existe mais.
+                WindowEvent::Destroyed => {
+                    prompt::window_gone(app, window.label());
+                    downloads::window_gone(app, window.label());
+                }
                 _ => {}
             }
         })
@@ -190,6 +203,7 @@ pub(crate) fn create_account_window(
     permissions::attach(&window)?;
     memory::tune(&window)?;
     bridge::attach(&window)?;
+    downloads::attach(&window)?;
     if profile.is_some() {
         accounts::open_when_isolated(&window, id)?;
     }
@@ -280,6 +294,12 @@ fn create_popup(
 
     permissions::attach(&window)?;
     permissions::close_with_page(&window)?;
+    // Download numa janela secundária pergunta na janela da conta dona dela.
+    let host = profile.map_or_else(
+        || MAIN_WINDOW.to_string(),
+        |p| accounts::label_for(&accounts::id_from_bytes(&p)),
+    );
+    downloads::attach_popup(&window, &host)?;
     Ok(window)
 }
 
@@ -472,5 +492,27 @@ mod tests {
         // Conta no QR code avisa o host (a foto gravada sai da barra).
         assert!(UI_SCRIPT.contains("\"accountUnlinked\""));
         assert!(!UI_SCRIPT.contains("innerHTML ="));
+        // 1.3.3: perguntas do host em pop-up (camada própria, resposta só
+        // com o id do host) e o pop-up/progresso/configuração dos downloads.
+        assert!(UI_SCRIPT.contains("if (d.wl === \"ask\") return onAsk(d);"));
+        assert!(UI_SCRIPT.contains("if (d.wl === \"askClose\") return onAskClose(d.id);"));
+        assert!(UI_SCRIPT.contains("if (d.wl === \"download\") return onDownload(d);"));
+        assert!(UI_SCRIPT.contains("send(\"answer\", { id: q.id, choice,"));
+        assert!(UI_SCRIPT.contains("send(\"askShown\", { id: q.id });"));
+        assert!(UI_SCRIPT.contains(".wl-backdrop.wl-ask { z-index: 2147483002; }"));
+        assert!(UI_SCRIPT.contains("send(\"downloadsPickFolder\")"));
+        assert!(UI_SCRIPT.contains("\"Perguntar onde salvar cada arquivo\""));
+        // Remoção reversível: aviso com "Desfazer" e "Restaurar" da lixeira.
+        assert!(UI_SCRIPT.contains("if (d.wl === \"accountRemoved\") return onAccountRemoved(d);"));
+        assert!(UI_SCRIPT.contains("send(\"restoreAccount\", { id: d.id })"));
+        assert!(UI_SCRIPT.contains("send(\"restoreAccount\", { id: r.id })"));
+        // Conta nunca vinculada sai de vez: o host manda "undo": false.
+        assert!(UI_SCRIPT.contains("if (d.undo === false) return toast("));
+        // "Não perguntar de novo" só manda lembrar botão lembrável.
+        assert!(UI_SCRIPT.contains("remember: !!(check && check.checked) && lembra(choice)"));
+        // Teclado do pop-up: janela e documento, captura, nada vaza.
+        assert!(UI_SCRIPT.contains("for (const target of [window, document]) {"));
+        assert!(UI_SCRIPT.contains("target.addEventListener(\"keydown\", onAskKey, true);"));
+        assert!(UI_SCRIPT.contains("e.stopImmediatePropagation();"));
     }
 }

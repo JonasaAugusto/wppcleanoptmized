@@ -16,10 +16,22 @@
 //! (TrySuspend) pararia os timers da página e as notificações.
 //!
 //! A página só pede (adicionar, trocar, remover, voltar); quem decide é o
-//! host, e remover uma conta pede confirmação numa caixa do Windows, fora da
-//! página. A exceção é o "Voltar" da tela do QR code de uma conta que acabou
-//! de ser adicionada e nunca foi vinculada: ela sai sem perguntar, porque não
-//! há sessão nenhuma a perder (veja `go_back`).
+//! host. Remover uma conta pede confirmação num pop-up do app dentro da
+//! página (com o tema escolhido; veja `prompt`). Esse pop-up está ao alcance
+//! dos scripts do WhatsApp Web, então a remoção é reversível: a conta sai da
+//! lista e a janela fecha, mas o perfil (a sessão) fica onde está, numa
+//! lixeira do app (`trash` no arquivo das contas) por `TRASH_DAYS` dias. O
+//! aviso final traz "Desfazer", e as Configurações listam as removidas com
+//! "Restaurar". Só o prazo (conferido a cada hora e ao abrir o app) tira uma
+//! conta da lixeira e apaga o perfil: a lixeira não tem teto por quantidade,
+//! então encher a lixeira (por exemplo, com contas novas criadas e removidas
+//! por um script) não empurra para fora uma conta removida antes. A exceção
+//! é a conta adicionada que nunca foi vinculada (o QR code nunca foi lido):
+//! ela não tem sessão a perder, então não entra na lixeira e o perfil é
+//! apagado na hora, tanto pelo "Remover" quanto pelo "Voltar" da tela do QR
+//! code (este sem perguntar; veja `go_back`). "Nunca vinculada" é o que a
+//! página informou, como no "Voltar": um script que escondesse a vinculação
+//! desde a leitura do QR code já apagaria essa conta pelo "Voltar".
 //!
 //! O mesmo número pode acabar vinculado em duas contas (o QR code da conta
 //! nova lido com o celular da conta que já estava aberta). As duas janelas
@@ -30,21 +42,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
 use webview2_com::{take_pwstr, Microsoft::Web::WebView2::Win32::*};
-use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
-    MB_TOPMOST, MB_YESNO, MESSAGEBOX_STYLE,
-};
 use windows_core::{Interface, PCWSTR, PWSTR};
 
-use crate::{bridge, lock, memory, origin, settings};
+use crate::ask::{Button, Question, STYLE_DANGER, STYLE_PRIMARY};
+use crate::{bridge, lock, memory, origin, prompt, settings};
 
 /// Conta principal: perfil padrão do WebView2 e janela `main`.
 pub const MAIN_ID: &str = "main";
@@ -57,6 +66,15 @@ const MAX_PHOTO_LEN: usize = 2048;
 /// vez que o app abrir.
 const REMOVE_TRIES: u32 = 5;
 const REMOVE_WAIT: Duration = Duration::from_secs(3);
+/// Dias que uma conta removida fica na lixeira, restaurável, antes de o
+/// perfil ser apagado.
+pub const TRASH_DAYS: u64 = 7;
+pub const TRASH_SECS: u64 = TRASH_DAYS * 24 * 60 * 60;
+/// De quanto em quanto tempo a lixeira é conferida com o app aberto.
+const TRASH_CHECK: Duration = Duration::from_secs(60 * 60);
+/// Pergunta de conta numa janela escondida pela troca de conta vale
+/// "Manter" depois disto (o pedido pode ser refeito na janela nova).
+pub const ACCOUNT_QUESTION_HIDDEN_MS: u64 = 20_000;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -86,6 +104,21 @@ pub struct Accounts {
     pub active: String,
     /// Perfis de contas removidas que ainda não puderam ser apagados.
     pub pending_removal: Vec<String>,
+    /// Lixeira: contas removidas cujo perfil ainda existe e pode voltar.
+    pub trash: Vec<Removed>,
+}
+
+/// Conta na lixeira: fora da lista e sem janela, com o perfil intacto.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Removed {
+    pub account: Account,
+    /// Quando saiu (segundos desde 1970).
+    pub removed_at: u64,
+    /// Posição na lista quando saiu (1 = logo depois da principal).
+    pub position: usize,
+    /// Era a conta da frente: ao restaurar, volta para a frente.
+    pub active: bool,
 }
 
 impl Default for Accounts {
@@ -97,8 +130,26 @@ impl Default for Accounts {
             }],
             active: MAIN_ID.into(),
             pending_removal: Vec::new(),
+            trash: Vec::new(),
         }
     }
+}
+
+/// O que aconteceu com uma conta removida.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removal {
+    /// Na lixeira, com a sessão: "Desfazer" e "Restaurar" a devolvem.
+    Trashed,
+    /// Nunca vinculada: saiu de vez (não havia sessão a perder).
+    Discarded,
+}
+
+/// Agora, em segundos desde 1970 (o relógio da lixeira).
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn is_extra_id(id: &str) -> bool {
@@ -222,7 +273,79 @@ impl Accounts {
             }
         }
         self.pending_removal = pending;
+        let mut trash: Vec<Removed> = Vec::new();
+        for mut removed in std::mem::take(&mut self.trash) {
+            let id = removed.account.id.clone();
+            if !is_extra_id(&id)
+                || self.contains(&id)
+                || self.pending_removal.contains(&id)
+                || trash.iter().any(|r| r.account.id == id)
+            {
+                continue;
+            }
+            if !is_photo_url(&removed.account.photo) {
+                removed.account.photo.clear();
+            }
+            removed.position = removed.position.max(1);
+            trash.push(removed);
+        }
+        self.trash = trash;
         self
+    }
+
+    /// Tira da lista a conta extra cuja remoção foi confirmada, numa única
+    /// alteração. Conta nunca vinculada (`fresh`) não tem sessão a perder:
+    /// sai de vez e o perfil vai para a fila de apagar. As outras (vinculadas
+    /// ou de antes da 1.3.2, sem marca) vão para a lixeira com o perfil
+    /// intacto. A lixeira não tem teto: nenhuma remoção nova tira dela uma
+    /// conta removida antes; só o prazo (`purge_trash`) tira.
+    pub fn remove_account(&mut self, id: &str, now: u64) -> Option<Removal> {
+        if !is_extra_id(id) {
+            return None;
+        }
+        let position = self.list.iter().position(|a| a.id == id)?;
+        let account = self.list.remove(position);
+        if account.fresh && !account.linked {
+            self.pending_removal.push(account.id);
+            return Some(Removal::Discarded);
+        }
+        let active = self.active == id;
+        self.trash.retain(|r| r.account.id != id);
+        self.trash.push(Removed {
+            account,
+            removed_at: now,
+            position,
+            active,
+        });
+        Some(Removal::Trashed)
+    }
+
+    /// Devolve a conta da lixeira à lista, na posição de antes (ou no fim, se
+    /// a lista encolheu), com a sessão de antes.
+    pub fn restore(&mut self, id: &str) -> Option<Removed> {
+        let index = self.trash.iter().position(|r| r.account.id == id)?;
+        let removed = self.trash.remove(index);
+        let at = removed.position.clamp(1, self.list.len());
+        self.list.insert(at, removed.account.clone());
+        Some(removed)
+    }
+
+    /// Esvazia da lixeira o que passou de `TRASH_SECS`: o perfil vai para a
+    /// fila de apagar. Remoção datada no futuro (relógio do Windows que
+    /// voltou) passa a contar de agora. Verdadeiro se alguma saiu.
+    pub fn purge_trash(&mut self, now: u64) -> bool {
+        let before = self.trash.len();
+        let mut expired = Vec::new();
+        self.trash.retain_mut(|r| {
+            r.removed_at = r.removed_at.min(now);
+            let keep = now < r.removed_at.saturating_add(TRASH_SECS);
+            if !keep {
+                expired.push(r.account.id.clone());
+            }
+            keep
+        });
+        self.pending_removal.extend(expired);
+        self.trash.len() != before
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -343,7 +466,21 @@ impl Accounts {
             })
             .collect();
         let back = self.back_target(own, previous, session);
-        json!({ "wl": "accounts", "self": own, "list": list, "back": back })
+        // Lixeira, a mais recente primeiro (horários em ms, para a página).
+        let trash: Vec<_> = self
+            .trash
+            .iter()
+            .rev()
+            .map(|r| {
+                json!({
+                    "id": r.account.id,
+                    "photo": r.account.photo,
+                    "removedAt": r.removed_at.saturating_mul(1000),
+                    "until": r.removed_at.saturating_add(TRASH_SECS).saturating_mul(1000),
+                })
+            })
+            .collect();
+        json!({ "wl": "accounts", "self": own, "list": list, "back": back, "trash": trash })
     }
 }
 
@@ -536,6 +673,79 @@ fn read_file(path: &Path) -> Accounts {
     }
 }
 
+// --------------------------------------------------------------- perguntas
+
+/// Pergunta de remover uma conta: "Manter" tem o foco e é o Esc; o botão
+/// de perigo diz qual conta sai. A remoção vai para a lixeira (`TRASH_DAYS`);
+/// conta nunca vinculada (`fresh`) sai de vez, e o texto diz isso.
+pub fn removal_question(number: usize, fresh: bool) -> Question {
+    let text = if fresh {
+        "Esta conta ainda não foi conectada a um WhatsApp (o QR code não foi \
+         lido). Ela sai da lista deste computador; as outras não mudam."
+            .to_string()
+    } else {
+        format!(
+            "A conta sai da lista e para de receber mensagens neste computador; as \
+             outras não mudam. Por {TRASH_DAYS} dias dá para desfazer, no aviso que \
+             aparece em seguida ou nas Configurações. Depois, a sessão é apagada.\n\n\
+             Para o celular também esquecer este computador, antes abra a conta e use \
+             ⋮ > Desconectar."
+        )
+    };
+    Question {
+        kind: "warning",
+        title: format!("Remover a Conta {number}?"),
+        text,
+        buttons: vec![
+            Button::new("keep", "Manter", ""),
+            Button::new("remove", format!("Remover Conta {number}"), STYLE_DANGER),
+        ],
+        safe: "keep".into(),
+        focus: "keep".into(),
+        hidden_ttl_ms: Some(ACCOUNT_QUESTION_HIDDEN_MS),
+        ..Question::default()
+    }
+}
+
+/// Pergunta da conta repetida (o mesmo número conectado duas vezes).
+pub fn duplicate_question(copy: usize, original: usize) -> Question {
+    Question {
+        kind: "warning",
+        title: format!("A Conta {copy} é o mesmo WhatsApp da Conta {original}"),
+        text: format!(
+            "O mesmo número foi conectado duas vezes neste computador, e as duas \
+             sessões ficam abertas: mesma foto, mensagens e notificações em dobro.\n\n\
+             Remover a Conta {copy} deste computador? A Conta {original} continua como está. \
+             Depois, no celular, em Dispositivos conectados, desconecte o aparelho que sobrar."
+        ),
+        buttons: vec![
+            Button::new("keep", "Manter as duas", ""),
+            Button::new("remove", format!("Remover Conta {copy}"), STYLE_DANGER),
+        ],
+        safe: "keep".into(),
+        focus: "keep".into(),
+        hidden_ttl_ms: Some(ACCOUNT_QUESTION_HIDDEN_MS),
+        ..Question::default()
+    }
+}
+
+/// Aviso de WebView2 antigo demais para separar as sessões (um botão só).
+pub fn isolation_notice() -> Question {
+    Question {
+        kind: "info",
+        title: "Não foi possível abrir outra conta".into(),
+        text: "O Microsoft Edge WebView2 Runtime deste computador é antigo demais \
+               para separar as sessões.\n\n\
+               Atualize o Windows (ou o WebView2 Runtime) e tente de novo."
+            .into(),
+        buttons: vec![Button::new("ok", "Entendi", STYLE_PRIMARY)],
+        safe: "ok".into(),
+        focus: "ok".into(),
+        hidden_ttl_ms: Some(ACCOUNT_QUESTION_HIDDEN_MS),
+        ..Question::default()
+    }
+}
+
 // ----------------------------------------------------------------- janelas
 
 pub fn window<R: Runtime>(app: &AppHandle<R>, id: &str) -> Option<WebviewWindow<R>> {
@@ -572,11 +782,21 @@ fn ensure_window(app: &AppHandle, id: &str) -> Option<WebviewWindow> {
     }
 }
 
-/// Abre as outras contas em segundo plano, uma de cada vez, e termina de
-/// apagar perfis de contas removidas.
+/// Abre as outras contas em segundo plano, uma de cada vez, esvazia da
+/// lixeira o que venceu e termina de apagar perfis de contas removidas. A
+/// lixeira é conferida de novo a cada hora com o app aberto.
 pub fn open_others_later(app: &AppHandle) {
+    let checker = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(TRASH_CHECK);
+        if purge_trash(&checker) {
+            delete_pending_profiles(&checker);
+            broadcast(&checker);
+        }
+    });
     let app = app.clone();
     std::thread::spawn(move || {
+        purge_trash(&app);
         delete_pending_profiles(&app);
         for account in app.state::<State>().get().list {
             if window(&app, &account.id).is_some() {
@@ -636,9 +856,12 @@ pub fn switch_to(app: &AppHandle, id: &str) {
         }
         _ => {}
     }
+    prompt::window_shown(app, to.label());
     if let Some(from) = from {
         let _ = from.hide();
         memory::park(&from);
+        // Pergunta de conta deixada lá tem prazo (ACCOUNT_QUESTION_HIDDEN_MS).
+        prompt::window_hidden(app, from.label());
     }
     broadcast(app);
 }
@@ -745,42 +968,175 @@ pub fn mark_unlinked(app: &AppHandle, label: &str) {
     }
 }
 
-/// Remove uma conta extra deste computador, com confirmação do Windows.
-pub fn remove(app: &AppHandle, id: &str) {
+/// Pergunta de remoção aberta para uma conta.
+struct Asking {
+    account: String,
+    turn: u64,
+    /// Id da pergunta (vazio enquanto ela é criada).
+    question: String,
+    /// Janela do pop-up; `None` = caixa do Windows.
+    label: Option<String>,
+}
+
+static ASKING: Mutex<Vec<Asking>> = Mutex::new(Vec::new());
+static TURN: AtomicU64 = AtomicU64::new(0);
+
+fn asking() -> std::sync::MutexGuard<'static, Vec<Asking>> {
+    ASKING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Remove uma conta extra deste computador (para a lixeira; a nunca
+/// vinculada sai de vez), depois de
+/// "Remover" no pop-up mostrado na janela que pediu (`from`). Chamar fora da
+/// thread principal. Uma pergunta por conta de cada vez: pedido repetido na
+/// mesma janela não cria outra. Pedido vindo de outra janela (a do pop-up
+/// ficou escondida pela troca de conta) tira a pergunta antiga ("Manter") e
+/// pergunta de novo aqui.
+pub fn remove(app: &AppHandle, id: &str, from: &str) {
     let state = app.state::<State>();
     let accounts = state.get();
     let Some(number) = accounts.number(id).filter(|_| is_extra_id(id)) else {
         return;
     };
+    // Só muda o texto: quem decide entre lixeira e apagar é `remove_account`,
+    // no momento da remoção.
+    let fresh = accounts.can_discard(id);
     if app.state::<lock::LockState>().is_locked() {
         return;
     }
-    let question = format!(
-        "Remover a Conta {number} deste computador?\n\n\
-         A sessão dela neste PC é apagada; as outras contas não mudam.\n\n\
-         Para o celular também tirar este computador da lista de aparelhos \
-         conectados, antes abra a conta e use ⋮ > Desconectar."
-    );
-    if !message_box(&question, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) {
-        return;
+    let previous = asking()
+        .iter()
+        .find(|a| a.account == id)
+        .map(|a| (a.question.clone(), a.label.clone()));
+    if let Some((question, label)) = previous {
+        let elsewhere = label.is_some_and(|l| l != from);
+        if !elsewhere || question.is_empty() {
+            return;
+        }
+        // Resolve na hora com "Manter": a função abaixo tira a entrada.
+        prompt::dismiss(app, &question);
+        if asking().iter().any(|a| a.account == id) {
+            return;
+        }
     }
-    remove_now(app, id, MAIN_ID);
+    let turn = TURN.fetch_add(1, Ordering::SeqCst);
+    asking().push(Asking {
+        account: id.to_string(),
+        turn,
+        question: String::new(),
+        label: None,
+    });
+    let (handle, account, asked_from) = (app.clone(), id.to_string(), from.to_string());
+    let (question, label) = prompt::ask_account(
+        app,
+        Some(from),
+        removal_question(number, fresh),
+        Box::new(move |_, outcome| {
+            asking().retain(|a| a.turn != turn);
+            if outcome.choice != "remove" {
+                return;
+            }
+            // Pode ter vindo da thread da interface: a troca de janela não.
+            std::thread::spawn(move || {
+                let state = handle.state::<State>();
+                // Confere de novo: o pop-up pode ter ficado aberto enquanto
+                // algo mudou.
+                if handle.state::<lock::LockState>().is_locked()
+                    || state.get().number(&account) != Some(number)
+                {
+                    return;
+                }
+                remove_now(&handle, &account, MAIN_ID, Some(&asked_from));
+            });
+        }),
+    );
+    if let Some(entry) = asking().iter_mut().find(|a| a.turn == turn) {
+        entry.question = question;
+        entry.label = label;
+    }
 }
 
-/// Remove a conta já confirmada; se ela estava na frente, `instead` entra.
-fn remove_now(app: &AppHandle, id: &str, instead: &str) {
+/// Remove a conta já confirmada: janela fechada, conta na lixeira (o perfil
+/// fica) e aviso com "Desfazer" na janela que pediu (ou na da frente). Conta
+/// nunca vinculada sai de vez: o perfil é apagado e o aviso vem sem
+/// "Desfazer". Se ela estava na frente, `instead` entra.
+fn remove_now(app: &AppHandle, id: &str, instead: &str, from: Option<&str>) {
     let state = app.state::<State>();
+    let Some(number) = state.get().number(id) else {
+        return;
+    };
     if state.active() == id {
         switch_to(app, instead);
     }
-    forget(app, id);
-    state.update(|a| a.pending_removal.push(id.to_string()));
-    delete_pending_profiles(app);
+    let now = now_secs();
+    let mut removal = None;
+    forget_with(app, id, |a| removal = a.remove_account(id, now));
+    let Some(removal) = removal else {
+        return;
+    };
+    if removal == Removal::Discarded {
+        delete_pending_profiles(app);
+    }
+    let undo = removal == Removal::Trashed;
+    let own = label_for(id);
+    let target = from
+        .filter(|label| *label != own)
+        .and_then(|label| app.get_webview_window(label))
+        .or_else(|| active_window(app));
+    if let Some(window) = target {
+        bridge::post_to(
+            &window,
+            json!({ "wl": "accountRemoved", "id": id, "n": number, "days": TRASH_DAYS, "undo": undo }),
+        );
+    }
+}
+
+/// "Desfazer" do aviso de remoção, ou "Restaurar" nas Configurações: a conta
+/// volta da lixeira para a lista, na posição de antes, com a sessão de antes.
+/// Se ela era a da frente, volta para a frente. Chamar fora da thread
+/// principal. Qualquer script da página pode pedir isto: só devolve.
+pub fn restore(app: &AppHandle, id: &str, from: &str) {
+    if !is_extra_id(id) || app.state::<lock::LockState>().is_locked() {
+        return;
+    }
+    let state = app.state::<State>();
+    let mut restored = None;
+    state.update(|a| restored = a.restore(id));
+    let Some(removed) = restored else {
+        return;
+    };
+    if removed.active {
+        switch_to(app, id);
+    } else {
+        broadcast(app);
+        if let Some(window) = ensure_window(app, id) {
+            memory::park(&window);
+        }
+    }
+    let number = state.get().number(id);
+    let target = app
+        .get_webview_window(from)
+        .filter(|w| w.is_visible().unwrap_or(false))
+        .or_else(|| active_window(app));
+    if let (Some(window), Some(n)) = (target, number) {
+        bridge::post_to(
+            &window,
+            json!({ "wl": "accountRestored", "id": id, "n": n }),
+        );
+    }
+}
+
+/// Esvazia da lixeira o que venceu (o perfil vai para a fila de apagar).
+fn purge_trash(app: &AppHandle) -> bool {
+    let mut purged = false;
+    app.state::<State>()
+        .update(|a| purged = a.purge_trash(now_secs()));
+    purged
 }
 
 /// Oferece remover cada conta que é cópia de outra (o mesmo número vinculado
-/// duas vezes), uma vez por execução, numa caixa do Windows. Nunca a
-/// principal: a cópia é sempre a que entrou depois.
+/// duas vezes), uma vez por execução, num pop-up na janela da frente. Nunca
+/// a principal: a cópia é sempre a que entrou depois.
 fn offer_duplicate_removal(app: &AppHandle) {
     let state = app.state::<State>();
     if app.state::<lock::LockState>().is_locked() {
@@ -796,25 +1152,18 @@ fn offer_duplicate_removal(app: &AppHandle) {
         };
         let app = app.clone();
         std::thread::spawn(move || {
-            let question = format!(
-                "A Conta {n} é o mesmo WhatsApp da Conta {m}: o mesmo número foi \
-                 conectado duas vezes neste computador, e as duas sessões ficam \
-                 abertas (mesma foto, mensagens e notificações em dobro).\n\n\
-                 Remover a Conta {n} deste computador? A Conta {m} continua como está.\n\n\
-                 Depois, no celular, em Dispositivos conectados, desconecte o \
-                 aparelho que sobrar."
-            );
-            if !message_box(&question, MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2) {
+            let outcome = prompt::ask_blocking(&app, None, duplicate_question(n, m));
+            if outcome.choice != "remove" {
                 return;
             }
             let state = app.state::<State>();
-            // Confere de novo: a caixa pode ter ficado aberta enquanto algo mudou.
+            // Confere de novo: o pop-up pode ter ficado aberto enquanto algo mudou.
             let still = state
                 .get()
                 .duplicates(&state.session())
                 .contains(&(copy.clone(), original.clone()));
             if still && !app.state::<lock::LockState>().is_locked() {
-                remove_now(&app, &copy, &original);
+                remove_now(&app, &copy, &original, None);
             }
         });
     }
@@ -822,11 +1171,17 @@ fn offer_duplicate_removal(app: &AppHandle) {
 
 /// Fecha a janela e tira a conta da lista (o perfil fica para depois).
 fn forget(app: &AppHandle, id: &str) {
+    forget_with(app, id, |a| a.list.retain(|account| account.id != id));
+}
+
+/// Fecha a janela e tira a conta da lista com `change` (sem a conta na
+/// lista, nada do que ela informou nesta execução vale mais).
+fn forget_with(app: &AppHandle, id: &str, change: impl FnOnce(&mut Accounts)) {
     if let Some(window) = window(app, id) {
         let _ = window.destroy();
     }
     let state = app.state::<State>();
-    state.update(|a| a.list.retain(|account| account.id != id));
+    state.update(change);
     state.forget_unread(id);
     state.change_session(|s| {
         s.live.remove(id);
@@ -959,28 +1314,8 @@ fn isolation_failed(app: &AppHandle, id: &str) {
     }
     // Nenhum perfil novo foi criado: só a janela e a entrada na lista saem.
     forget(app, id);
-    message_box(
-        "Não foi possível abrir outra conta: o Microsoft Edge WebView2 Runtime \
-         deste computador é antigo demais para separar as sessões.\n\n\
-         Atualize o Windows (ou o WebView2 Runtime) e tente de novo.",
-        MB_OK | MB_ICONINFORMATION,
-    );
-}
-
-/// Caixa de mensagem do Windows, fora da página. Verdadeiro se a resposta for Sim.
-fn message_box(text: &str, style: MESSAGEBOX_STYLE) -> bool {
-    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (text, caption) = (wide(text), wide(crate::APP_NAME));
-    // SAFETY: os dois buffers terminam em zero e vivem até o fim da chamada.
-    let answer = unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(text.as_ptr()),
-            PCWSTR(caption.as_ptr()),
-            style | MB_TOPMOST | MB_SETFOREGROUND,
-        )
-    };
-    answer == IDYES
+    // Aviso na janela da frente (a da conta extra nunca saiu do about:blank).
+    prompt::notify(app, isolation_notice());
 }
 
 #[cfg(test)]
@@ -1065,6 +1400,7 @@ mod tests {
             ],
             active: "sumiu".into(),
             pending_removal: vec![A.into(), "x".into(), "c".repeat(32), "c".repeat(32)],
+            trash: Vec::new(),
         }
         .sanitized();
         let ids: Vec<_> = accounts.list.iter().map(|a| a.id.as_str()).collect();
@@ -1090,6 +1426,7 @@ mod tests {
             list: vec![extra(MAIN_ID), fresh(A)],
             active: A.into(),
             pending_removal: Vec::new(),
+            trash: Vec::new(),
         };
         let unread = HashMap::from([(A.to_string(), 4)]);
         let none = Session::default();
@@ -1115,6 +1452,7 @@ mod tests {
             list: vec![fresh(MAIN_ID), extra(A), fresh(B)],
             active: B.into(),
             pending_removal: Vec::new(),
+            trash: Vec::new(),
         };
         // Mesmo marcada (arquivo adulterado), a principal nunca é descartável.
         assert!(!accounts.can_discard(MAIN_ID));
@@ -1186,6 +1524,7 @@ mod tests {
             list: vec![extra(MAIN_ID), extra(A), fresh(B)],
             active: B.into(),
             pending_removal: Vec::new(),
+            trash: Vec::new(),
         };
         let none = Session::default();
         assert_eq!(accounts.back_target(B, Some(A), &none).as_deref(), Some(A));
@@ -1246,6 +1585,7 @@ mod tests {
             list: vec![extra(MAIN_ID), with_photo(A), extra(B)],
             active: MAIN_ID.into(),
             pending_removal: Vec::new(),
+            trash: Vec::new(),
         }
         .sanitized();
         let none = Session::default();
@@ -1519,6 +1859,326 @@ mod tests {
         assert_eq!(State::load(Some(path.clone())).get(), Accounts::default());
         assert!(path.with_extension("json.bad").exists());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    fn three() -> Accounts {
+        Accounts {
+            list: vec![extra(MAIN_ID), extra(A), extra(B)],
+            active: A.into(),
+            ..Accounts::default()
+        }
+        .sanitized()
+    }
+
+    const T0: u64 = 1_766_400_000;
+
+    #[test]
+    fn remover_vai_para_a_lixeira_e_desfazer_devolve_igual() {
+        let before = three();
+        let mut a = before.clone();
+        assert_eq!(a.remove_account(A, T0), Some(Removal::Trashed));
+        let a = a.sanitized();
+        assert_eq!(
+            a.list.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+            [MAIN_ID, B]
+        );
+        assert_eq!(a.active, MAIN_ID, "a da frente saiu: a principal entra");
+        // O perfil (a sessão) não vai para a fila de apagar.
+        assert!(a.pending_removal.is_empty());
+        assert_eq!(a.trash.len(), 1);
+        assert_eq!((a.trash[0].position, a.trash[0].active), (1, true));
+        let mut a = a;
+        let removed = a.restore(A).unwrap();
+        assert!(removed.active, "volta para a frente");
+        let mut a = a.sanitized();
+        assert_eq!(a.list, before.list, "mesma posição, foto e marcas");
+        assert!(a.trash.is_empty());
+        assert!(a.restore(A).is_none(), "uso único");
+        // Nunca a principal, nem conta fora da lista.
+        let mut b = three();
+        assert!(b.remove_account(MAIN_ID, T0).is_none());
+        assert!(b.remove_account(&"c".repeat(32), T0).is_none());
+        assert_eq!(b, three());
+    }
+
+    #[test]
+    fn confirmacao_forjada_de_remocao_e_recuperavel() {
+        // O pop-up vive no mesmo mundo JavaScript do WhatsApp Web: um script
+        // da página consegue confirmar "Remover" de outra conta (o host não
+        // distingue clique de script). O efeito é reversível: a conta vai
+        // para a lixeira, a sessão fica, e "Desfazer"/"Restaurar" devolve
+        // tudo como estava.
+        use crate::ask::{Answered, Questions};
+        let before = three();
+        let mut q: Questions<()> = Questions::default();
+        q.page_ready("main", 0);
+        q.ask("forjada", "main", removal_question(3, false), (), 0);
+        q.shown("main", "forjada", 10);
+        let choice = match q.answer(
+            "main",
+            "forjada",
+            "remove",
+            false,
+            10 + crate::ask::MIN_DANGER_MS,
+        ) {
+            Answered::Done(r, _) => r.choice,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(choice, "remove", "o host aceita: nada prova o clique");
+        let mut a = before.clone();
+        assert_eq!(a.remove_account(B, T0), Some(Removal::Trashed));
+        let a = a.sanitized();
+        assert!(!a.contains(B));
+        assert!(
+            a.pending_removal.is_empty(),
+            "a sessão da Conta 3 não foi apagada"
+        );
+        let page = a.for_page(MAIN_ID, &HashMap::new(), None, &Session::default());
+        assert_eq!(page["trash"][0]["id"], B);
+        assert_eq!(page["trash"][0]["until"], (T0 + TRASH_SECS) * 1000);
+        let mut a = a;
+        a.restore(B).unwrap();
+        assert_eq!(a.sanitized().list, before.list);
+    }
+
+    #[test]
+    fn lixeira_vence_em_sete_dias_e_ao_abrir_o_app() {
+        let mut a = three();
+        a.remove_account(B, T0);
+        let mut a = a.sanitized();
+        assert!(!a.purge_trash(T0 + TRASH_SECS - 1));
+        assert_eq!(a.trash.len(), 1);
+        // Gravada em disco e lida de novo no próximo início, já vencida.
+        let text = serde_json::to_string(&a).unwrap();
+        let mut again = serde_json::from_str::<Accounts>(&text).unwrap().sanitized();
+        assert_eq!(again.trash, a.trash);
+        assert!(again.purge_trash(T0 + TRASH_SECS));
+        assert!(again.trash.is_empty());
+        assert_eq!(again.pending_removal, [B], "só agora o perfil é apagado");
+        assert!(again.restore(B).is_none());
+        // Relógio que voltou: conta a partir de agora, não some na hora
+        // nem fica para sempre.
+        let mut c = three();
+        c.remove_account(A, T0 + 1_000_000);
+        assert!(!c.purge_trash(T0));
+        assert_eq!(c.trash[0].removed_at, T0);
+        assert!(c.purge_trash(T0 + TRASH_SECS));
+    }
+
+    #[test]
+    fn lixeira_corrigida_e_sem_teto() {
+        let mut a = three();
+        a.trash = vec![
+            Removed {
+                account: extra("x"),
+                ..Removed::default()
+            },
+            Removed {
+                account: extra(A),
+                ..Removed::default()
+            },
+            Removed {
+                account: extra(&"c".repeat(32)),
+                position: 0,
+                ..Removed::default()
+            },
+            Removed {
+                account: extra(&"c".repeat(32)),
+                ..Removed::default()
+            },
+        ];
+        a.trash[2].account.photo = "javascript:alert(1)".into();
+        let a = a.sanitized();
+        assert_eq!(
+            a.trash.len(),
+            1,
+            "id inválido, conta na lista e repetida saem"
+        );
+        assert_eq!(a.trash[0].account.id, "c".repeat(32));
+        assert_eq!(a.trash[0].position, 1);
+        assert!(a.trash[0].account.photo.is_empty());
+        // Sem teto por quantidade: nenhuma conta sai da lixeira por causa
+        // de outra; só o prazo tira.
+        let mut b = Accounts::default();
+        let ids: Vec<String> = (0..40).map(|i| format!("{i:032x}")).collect();
+        for id in &ids {
+            b.list.push(extra(id));
+        }
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(b.remove_account(id, T0 + i as u64), Some(Removal::Trashed));
+        }
+        assert_eq!(b.trash.len(), ids.len());
+        assert!(b.pending_removal.is_empty());
+        // Restaurar com a lista menor vai para o fim.
+        let last = ids[ids.len() - 1].clone();
+        b.trash.iter_mut().for_each(|r| r.position = 99);
+        b.restore(&last).unwrap();
+        assert_eq!(b.list.last().unwrap().id, last);
+    }
+
+    #[test]
+    fn pergunta_de_remover_fala_da_lixeira_e_tem_prazo_escondida() {
+        let q = removal_question(2, false);
+        assert!(q.text.contains("7 dias") && q.text.contains("desfazer"));
+        assert!(!q.text.contains("é apagada;"), "não diz que apaga na hora");
+        // Conta nunca vinculada sai de vez: o texto não promete desfazer.
+        let q = removal_question(2, true);
+        assert!(q.text.contains("ainda não foi conectada"));
+        assert!(!q.text.contains("desfazer") && !q.text.contains("dias"));
+        assert_eq!(q.buttons, removal_question(2, false).buttons);
+        for q in [
+            removal_question(2, false),
+            removal_question(2, true),
+            duplicate_question(2, 1),
+            isolation_notice(),
+        ] {
+            assert_eq!(q.hidden_ttl_ms, Some(ACCOUNT_QUESTION_HIDDEN_MS));
+        }
+    }
+
+    #[test]
+    fn perguntas_de_conta_tem_saida_segura_e_botao_de_perigo_claro() {
+        for q in [
+            removal_question(2, false),
+            removal_question(2, true),
+            duplicate_question(2, 1),
+        ] {
+            assert_eq!(q.safe, "keep");
+            assert_eq!(q.focus, "keep", "o foco inicial é o botão seguro");
+            let remove = q.buttons.iter().find(|b| b.id == "remove").unwrap();
+            assert_eq!(remove.label, "Remover Conta 2");
+            assert_eq!(remove.style, STYLE_DANGER);
+            let keep = q.buttons.iter().find(|b| b.id == "keep").unwrap();
+            assert_eq!(keep.style, "");
+            assert!(q.check.is_none() && q.ttl_ms.is_none());
+            // Nunca Sim/Não genérico.
+            assert!(q
+                .buttons
+                .iter()
+                .all(|b| !["Sim", "Não", "Yes", "No", "OK"].contains(&b.label.as_str())));
+        }
+        assert_eq!(duplicate_question(3, 1).buttons[0].label, "Manter as duas");
+        assert!(duplicate_question(3, 1)
+            .title
+            .contains("Conta 3 é o mesmo WhatsApp da Conta 1"));
+        let notice = isolation_notice();
+        assert_eq!(notice.buttons.len(), 1);
+        assert_eq!((notice.safe.as_str(), notice.focus.as_str()), ("ok", "ok"));
+        assert_eq!(notice.buttons[0].label, "Entendi");
+    }
+
+    #[test]
+    fn conta_nunca_vinculada_removida_sai_de_vez_sem_lixeira() {
+        let mut a = Accounts {
+            list: vec![extra(MAIN_ID), extra(A), fresh(B)],
+            active: B.into(),
+            ..Accounts::default()
+        }
+        .sanitized();
+        assert_eq!(a.remove_account(B, T0), Some(Removal::Discarded));
+        let mut a = a.sanitized();
+        assert!(a.trash.is_empty(), "não ocupa lugar na lixeira");
+        assert_eq!(a.pending_removal, [B], "perfil apagado na hora");
+        assert_eq!(a.active, MAIN_ID);
+        assert!(a.restore(B).is_none());
+        // Vinculada entre a pergunta e a resposta: vai para a lixeira.
+        let mut b = Accounts {
+            list: vec![extra(MAIN_ID), fresh(B)],
+            ..Accounts::default()
+        }
+        .sanitized();
+        b.list[1].linked = true;
+        let mut b = b.sanitized();
+        assert_eq!(b.remove_account(B, T0), Some(Removal::Trashed));
+        assert!(b.pending_removal.is_empty());
+        // Conta de antes da 1.3.2, sem marca nenhuma: lixeira.
+        let mut c = Accounts {
+            list: vec![
+                extra(MAIN_ID),
+                Account {
+                    id: A.into(),
+                    ..Account::default()
+                },
+            ],
+            ..Accounts::default()
+        }
+        .sanitized();
+        assert_eq!(c.remove_account(A, T0), Some(Removal::Trashed));
+    }
+
+    #[test]
+    fn contas_novas_removidas_nao_empurram_a_vitima_para_fora_da_lixeira() {
+        // Revisão 3: um script remove a Conta 2 por confirmação forjada e,
+        // em seguida, cria e remove contas novas sem parar ("addAccount" +
+        // "removeAccount" forjado), inclusive dando-as como vinculadas
+        // ("accountLinked" também vem da página). A Conta 2 continua na
+        // lixeira, restaurável, e o perfil dela não vai para a fila de apagar.
+        let state = State::load(None);
+        state.update(|a| {
+            a.list.push(Account {
+                linked: true,
+                ..extra(A)
+            });
+            a.list.push(extra(B));
+        });
+        let before = state.get();
+        state.update(|a| assert_eq!(a.remove_account(A, T0), Some(Removal::Trashed)));
+        for i in 0..60u64 {
+            let id = format!("{:032x}", 0xabc000 + i);
+            // Como `add`: conta nova, nunca vinculada, no fim da lista.
+            state.update(|a| {
+                a.list.push(fresh(&id));
+                a.active = id.clone();
+            });
+            if i % 2 == 1 {
+                // Como `mark_linked`, que a página pode pedir.
+                state.update(|a| {
+                    let account = a.list.iter_mut().find(|x| x.id == id).unwrap();
+                    account.linked = true;
+                    account.fresh = false;
+                });
+            }
+            let mut removal = None;
+            state.update(|a| removal = a.remove_account(&id, T0 + 10 + i));
+            let expected = if i % 2 == 1 {
+                Removal::Trashed
+            } else {
+                Removal::Discarded
+            };
+            assert_eq!(removal, Some(expected));
+        }
+        let after = state.get();
+        assert_eq!(
+            after.trash.len(),
+            31,
+            "a vítima e as 30 dadas como vinculadas"
+        );
+        assert!(after.trash.iter().any(|r| r.account.id == A));
+        assert!(!after.pending_removal.contains(&A.to_string()));
+        assert_eq!(after.pending_removal.len(), 30, "só as nunca vinculadas");
+        // A página mostra a vítima nas Configurações, mesmo depois das outras.
+        let page = after.for_page(MAIN_ID, &HashMap::new(), None, &Session::default());
+        let listed: Vec<&str> = page["trash"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed.len(), 31);
+        assert_eq!(listed.last(), Some(&A));
+        // Antes do prazo nada vence; restaurar devolve a lista de antes.
+        let mut a = after;
+        assert!(!a.purge_trash(T0 + TRASH_SECS - 1));
+        assert!(a.restore(A).is_some(), "a vítima continua restaurável");
+        let a = a.sanitized();
+        assert_eq!(
+            a.list.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+            before
+                .list
+                .iter()
+                .map(|x| x.id.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

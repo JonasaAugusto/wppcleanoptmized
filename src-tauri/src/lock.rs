@@ -141,7 +141,9 @@ fn show<R: Runtime>(window: &WebviewWindow<R>) {
 }
 
 /// Bloqueia, se houver senha. Sem senha, abre a tela de configurar.
-pub fn lock_now<R: Runtime>(app: &AppHandle<R>) {
+/// Pop-ups do host abertos valem a escolha segura (nenhuma sessão é apagada)
+/// e downloads esperando resposta são cancelados.
+pub fn lock_now(app: &AppHandle) {
     let has_password = app.state::<Store>().get().lock.has_password();
     if !has_password {
         open_settings(app);
@@ -150,6 +152,8 @@ pub fn lock_now<R: Runtime>(app: &AppHandle<R>) {
     if let Ok(mut s) = app.state::<LockState>().0.lock() {
         s.locked = true;
     }
+    crate::prompt::cancel_all(app);
+    crate::downloads::lock_all(app);
     for window in crate::accounts::windows(app) {
         let _ = window.hide();
     }
@@ -343,7 +347,7 @@ fn idle_time() -> Duration {
 }
 
 /// Verifica a cada 15 s. Não bloqueia com janela de chamada aberta.
-pub fn start_idle_watch<R: Runtime>(app: AppHandle<R>) {
+pub fn start_idle_watch(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(15));
         let lock = app.state::<Store>().get().lock;

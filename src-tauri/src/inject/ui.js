@@ -1,8 +1,10 @@
 // Interface própria do WhatsApp Lite dentro da página: largura ajustável da
 // lista de conversas, desfoque de privacidade, editor de cores do tema, fotos
 // das outras contas na barra de ícones, o "Sincronizar" do menu ⋮, o
-// "Voltar" na tela do QR code e o item do WhatsApp Lite (versão e
-// atualização) nas Configurações do WhatsApp.
+// "Voltar" na tela do QR code, o item do WhatsApp Lite (versão e
+// atualização) nas Configurações do WhatsApp, as perguntas do host em pop-up
+// (remover conta, conta repetida, onde salvar um download) e o progresso dos
+// downloads.
 //
 // Cada conta tem a sua janela com este mesmo script. O host repassa a todas
 // as mudanças de preferência feitas em qualquer uma.
@@ -75,6 +77,7 @@
     const s = raw && typeof raw === "object" ? raw : {};
     const blur = s.blur || {};
     const theme = s.theme || {};
+    const dl = s.downloads || {};
     const colors = {};
     for (const slot of SLOTS) {
       const c = theme.colors && theme.colors[slot.id];
@@ -93,6 +96,15 @@
         intensity: Math.min(24, Math.max(2, Number(blur.intensity) || 8)),
         revealOnHover: bool(blur.revealOnHover, true),
       },
+      // A página só muda o "perguntar". Pasta e ação lembrada são do host; da
+      // pasta chegam só o nome e o caminho abreviado (settings.rs).
+      downloads: {
+        ask: bool(dl.ask, true),
+        action: ["save", "saveAs", "open"].includes(dl.action) ? dl.action : "save",
+        custom: bool(dl.custom, false),
+        folderName: typeof dl.folderName === "string" && dl.folderName ? dl.folderName : "Downloads",
+        folderPath: typeof dl.folderPath === "string" ? dl.folderPath : "",
+      },
     };
   }
   const state = readSettings(initial);
@@ -107,6 +119,7 @@
     next.sound = sound;
     Object.assign(state, next);
     applyState();
+    refreshDownloadsSettings();
   }
   const appVersion = typeof initial?.appVersion === "string" ? initial.appVersion : "";
   // Modo apresentação: só nesta sessão, nunca salvo.
@@ -235,7 +248,7 @@
     .wl-kbd { font: 11px/1 ui-monospace, Consolas, monospace; padding: 2px 5px; border-radius: 4px; background: var(--WDS-surface-highlight, rgba(255,255,255,.1)); }
     .wl-text { margin: 0 0 10px; color: var(--WDS-content-deemphasized, #aaa); }
     .wl-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
-    .wl-btn.wl-primary { background: var(--WDS-accent, #21c063); color: #0a0a0a; font-weight: 600; }
+    .wl-btn.wl-primary { background: var(--WDS-accent, #21c063); color: var(--wl-on-accent, #0a0a0a); font-weight: 600; }
     .wl-btn.wl-primary:hover { background: var(--WDS-accent-emphasized, var(--WDS-accent, #21c063)); }
 
     /* Contas: botão +WhatsApp na cor de destaque do tema e as fotos das outras contas. */
@@ -251,7 +264,7 @@
     .wl-acct-n { background: color-mix(in srgb, var(--WDS-accent, #21c063) 30%, transparent); color: var(--WDS-content-default, #fafafa);
       font: 600 12px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
     .wl-acct-badge { position: absolute; top: 0; right: 0; min-width: 16px; height: 16px; padding: 0 4px; box-sizing: border-box; border-radius: 8px;
-      background: var(--WDS-accent, #21c063); color: #0a0a0a; font: 600 10px/16px "Segoe UI", system-ui, sans-serif; text-align: center;
+      background: var(--WDS-accent, #21c063); color: var(--wl-on-accent, #0a0a0a); font: 600 10px/16px "Segoe UI", system-ui, sans-serif; text-align: center;
       box-shadow: 0 0 0 2px var(--WDS-components-surface-nav-bar, #1d1f1f); }
     html[data-wl-blur~="photos"] .wl-acct img { ${BLUR_RULE} }
     html[data-wl-hover] .wl-acct:hover img { filter: none !important; }
@@ -306,7 +319,55 @@
     @keyframes wl-indet { from { transform: translateX(-100%) } to { transform: translateX(340%) } }
     .wl-spin { width: 14px; height: 14px; flex: none; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: wl-rot .8s linear infinite; }
     @keyframes wl-rot { to { transform: rotate(360deg) } }
-    @media (prefers-reduced-motion: reduce) { .wl-backdrop, .wl-switch, .wl-switch::after, .wl-rail-btn, .wl-back { animation: none; transition: none; } .wl-spin { animation-duration: 2.4s; } }
+    /* Perguntas do host: camada própria acima dos outros modais. */
+    .wl-backdrop.wl-ask { z-index: 2147483002; }
+    .wl-ask .wl-dialog { width: min(420px, calc(100vw - 32px)); }
+    .wl-ask .wl-head { gap: 12px; justify-content: flex-start; }
+    .wl-ask .wl-head h2 { flex: 1; min-width: 0; line-height: 1.3; }
+    .wl-ask-icon { width: 36px; height: 36px; flex: none; border-radius: 50%; display: grid; place-items: center;
+      background: color-mix(in srgb, var(--WDS-accent, #21c063) 18%, transparent); color: var(--WDS-accent, #21c063); }
+    .wl-ask-icon.wl-warn { background: color-mix(in srgb, var(--WDS-content-critical, #fb5061) 16%, transparent); color: var(--WDS-content-critical, #fb5061); }
+    .wl-ask-icon svg, .wl-file svg, .wl-ask-stack svg, .wl-dl svg:not(.wl-x svg) { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .wl-file { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; padding: 10px 12px; border-radius: 12px;
+      background: var(--WDS-surface-highlight, rgba(255,255,255,.06)); }
+    .wl-file svg { color: var(--WDS-content-deemphasized, #aaa); }
+    .wl-file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+    .wl-file-size { flex: none; font-size: 12px; color: var(--WDS-content-deemphasized, #aaa); font-variant-numeric: tabular-nums; }
+    .wl-ask-stack { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+    .wl-ask-stack .wl-btn { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 14px; border-radius: 12px; font-size: 14px; font-weight: 600; }
+    .wl-ask-stack .wl-btn > span { display: flex; flex-direction: column; min-width: 0; }
+    .wl-ask-stack .wl-btn small { font-size: 12px; font-weight: 400; opacity: .78; }
+    .wl-btn.wl-danger { background: var(--WDS-content-critical, #fb5061); color: #fff; font-weight: 600; }
+    .wl-btn.wl-danger:hover { background: var(--WDS-content-critical, #fb5061); filter: brightness(1.1); }
+    .wl-checkrow { display: flex; align-items: center; gap: 8px; margin: 14px 0 0; font-size: 13px; color: var(--WDS-content-deemphasized, #aaa); cursor: pointer; width: fit-content; }
+    .wl-check { margin: 0; width: 16px; height: 16px; accent-color: var(--WDS-accent, #21c063); cursor: pointer; }
+    .wl-check:focus-visible { outline: 2px solid var(--WDS-accent, #21c063); outline-offset: 2px; }
+    /* No pop-up o foco aparece sempre (também depois do mouse): mostra o que o Enter faz. */
+    .wl-ask .wl-btn:focus, .wl-ask .wl-x:focus { outline: 2px solid var(--WDS-content-default, #e9edef); outline-offset: 2px; }
+    .wl-ask .wl-btn.wl-primary:focus { outline-color: var(--WDS-accent, #21c063); }
+    .wl-ask .wl-btn:disabled { opacity: .45; cursor: default; }
+    .wl-ask .wl-btn:disabled:hover { background: var(--WDS-surface-highlight, rgba(255,255,255,.1)); }
+    .wl-toast .wl-toast-action { color: var(--WDS-accent, #21c063); font-weight: 600; background: transparent; }
+    .wl-toast .wl-toast-action:hover { background: var(--WDS-surface-highlight, rgba(255,255,255,.1)); }
+    /* Downloads: um cartão por arquivo no canto inferior direito. */
+    .wl-dl { position: fixed; z-index: 2147482999; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; width: min(340px, calc(100vw - 32px));
+      font: 13px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+    .wl-dl:empty { display: none; }
+    .wl-dl-card { padding: 10px 10px 10px 12px; border-radius: 12px; background: var(--WDS-surface-elevated-default, #1d1f1f); color: var(--WDS-content-default, #fafafa);
+      box-shadow: 0 10px 30px rgba(0,0,0,.35); animation: wl-fade .15s ease; }
+    .wl-dl-row { display: flex; align-items: center; gap: 10px; min-height: 26px; }
+    .wl-dl-ico { display: grid; place-items: center; width: 18px; flex: none; color: var(--WDS-accent, #21c063); }
+    .wl-dl-ico svg { width: 18px !important; height: 18px !important; }
+    .wl-dl-card.wl-failed .wl-dl-ico { color: var(--WDS-content-critical, #fb5061); }
+    .wl-dl-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .wl-dl-pct { flex: none; font-variant-numeric: tabular-nums; color: var(--WDS-content-deemphasized, #aaa); }
+    .wl-dl-sub { margin: 0 0 0 28px; font-size: 12px; color: var(--WDS-content-deemphasized, #aaa); }
+    .wl-dl .wl-bar { margin: 6px 4px 2px 28px; }
+    .wl-dl-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0 28px; }
+    .wl-dl .wl-x { width: 26px; height: 26px; flex: none; }
+    .wl-dl .wl-x svg { width: 14px; height: 14px; }
+    .wl-path { overflow-wrap: anywhere; }
+    @media (prefers-reduced-motion: reduce) { .wl-backdrop, .wl-switch, .wl-switch::after, .wl-rail-btn, .wl-back, .wl-dl-card { animation: none; transition: none; } .wl-spin { animation-duration: 2.4s; } }
   `;
 
   function styleElement(id, text) {
@@ -330,6 +391,17 @@
     return "#" + x.map((v, i) => Math.round(v * p + y[i] * (1 - p)).toString(16).padStart(2, "0")).join("");
   };
 
+  /** Luminância relativa (WCAG) de #rrggbb. */
+  const luminance = (hex) => {
+    const [r, g, b] = channels(hex).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  /** Preto ou branco, o de maior contraste sobre a cor. */
+  const onColor = (hex) => {
+    const l = luminance(hex);
+    return (l + 0.05) / 0.05 >= 1.05 / (l + 0.05) ? "#0a0a0a" : "#ffffff";
+  };
+
   function themeCss() {
     if (!state.theme.enabled) return "";
     const decl = [];
@@ -343,6 +415,9 @@
       const put = (v, hex) => decl.push(`${v}: ${hex} !important; ${v}-RGB: ${rgbOf(hex)} !important; ${v}-rgb: ${rgbOf(hex)} !important;`);
       for (const v of slot.vars) put(v, c);
       if (slot.id === "accent") {
+        // Texto sobre o destaque (botão principal): preto ou branco, o que
+        // tiver mais contraste com a cor escolhida.
+        decl.push(`--wl-on-accent: ${onColor(c)} !important;`);
         put("--WDS-accent-deemphasized", mixHex(c, 0.28, "#000000"));
         put("--WDS-components-filter-surface-selected", mixHex(c, 0.28, "#000000"));
         put("--WDS-accent-emphasized", mixHex(c, 0.35, "#ffffff"));
@@ -421,6 +496,13 @@
     download: ["M12 3.5v11", "M7.5 10.5l4.5 4.5 4.5-4.5", "M4.5 19.5h15"],
     // Visto dentro do círculo: atualizado.
     check: ["M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z", "M8.2 12.3l2.6 2.6 5-5.2"],
+    // Triângulo de atenção: perguntas com risco (remover conta).
+    warn: ["M10.3 4.2a2 2 0 0 1 3.4 0l7.4 12.8a2 2 0 0 1-1.7 3H4.6a2 2 0 0 1-1.7-3z", "M12 9.5v4.2", "M12 16.8h.01"],
+    info: ["M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z", "M12 11v5.5", "M12 7.6h.01"],
+    folder: ["M3.5 7A1.5 1.5 0 0 1 5 5.5h4.2l2 2.2H19A1.5 1.5 0 0 1 20.5 9.2v8.3A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"],
+    // Caixa com seta saindo: abrir com o programa padrão.
+    open: ["M14 4h6v6", "M20 4l-8.5 8.5", "M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"],
+    file: ["M14 3.5H7A1.5 1.5 0 0 0 5.5 5v14A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5V8z", "M14 3.5V8h4.5"],
   };
 
   /** Balão do WhatsApp com o fone, e um "+" no canto: abrir mais uma conta. */
@@ -469,7 +551,7 @@
   // ------------------------------------------------------------- contas
   // O host manda a lista de contas; esta janela é a `self`. As fotos das
   // outras ficam entre a galeria e a foto de perfil desta conta.
-  let accounts = { self: "", list: [], back: "" };
+  let accounts = { self: "", list: [], back: "", trash: [] };
   let photoSent = "";
 
   function readAccounts(d) {
@@ -491,7 +573,34 @@
       })),
       // Conta para onde o "Voltar" do QR code leva; vazio = sem botão.
       back: typeof d.back === "string" ? d.back : "",
+      // Lixeira: contas removidas que ainda podem voltar (a mais recente
+      // primeiro). Todas: a lixeira não tem teto, e uma conta removida antes
+      // não pode sumir da lista por causa das mais novas.
+      trash: (Array.isArray(d.trash) ? d.trash : []).filter((r) => r && typeof r.id === "string" && ACCOUNT_ID.test(r.id)).map((r) => ({
+        id: r.id,
+        photo: typeof r.photo === "string" && r.photo.startsWith("https://") ? r.photo : "",
+        removedAt: Number(r.removedAt) || 0,
+        until: Number(r.until) || 0,
+      })),
     };
+  }
+
+  const ACCOUNT_ID = /^[0-9a-f]{32}$/;
+  const shortDate = (ms) => { try { return new Date(ms).toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" }); } catch (_) { return ""; } };
+
+  // Conta removida: o host a pôs na lixeira (a sessão fica guardada) e este
+  // aviso traz "Desfazer". Depois de sumir, "Restaurar" nas Configurações.
+  // Conta que nunca foi conectada sai de vez (undo: false): aviso sem botão.
+  function onAccountRemoved(d) {
+    if (typeof d.id !== "string" || !ACCOUNT_ID.test(d.id)) return;
+    const n = Number(d.n) || 0;
+    if (d.undo === false) return toast((n ? "Conta " + n : "Conta") + " removida deste computador.");
+    const undo = h("button", { type: "button", class: "wl-btn wl-toast-action", onclick: () => { undo.disabled = true; send("restoreAccount", { id: d.id }); } }, "Desfazer");
+    toast(h("span", {}, (n ? "Conta " + n : "Conta") + " removida deste computador."), undo, 12000);
+  }
+  function onAccountRestored(d) {
+    const n = Number(d.n) || 0;
+    toast((n ? "Conta " + n : "Conta") + " de volta, com a sessão de antes.");
   }
 
   const unreadText = (n) => (n === 1 ? "1 não lida" : n + " não lidas");
@@ -562,7 +671,7 @@
       a.same ? h("p", { class: "wl-text" }, "Esta conta é o mesmo WhatsApp da conta aberta aqui: o mesmo número foi conectado duas vezes neste computador.") : null,
       h("p", { class: "wl-text" }, main
         ? "Conta principal. Para sair dela, use ⋮ > Desconectar dentro da própria conta."
-        : "Remover apaga a sessão desta conta neste computador; as outras contas não mudam. Para o celular também tirar este computador da lista de aparelhos conectados, antes use ⋮ > Desconectar dentro da conta."),
+        : "Remover tira esta conta deste computador; as outras não mudam. Por 7 dias dá para desfazer (a sessão fica guardada); depois, ela é apagada. Para o celular também esquecer este computador, antes use ⋮ > Desconectar dentro da conta."),
       h("div", { class: "wl-actions" },
         main ? null : h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); send("removeAccount", { id: a.id }); } }, "Remover deste computador"),
         isSelf ? null : h("button", { type: "button", class: "wl-btn wl-primary", onclick: () => { closeDialog(); send("switchAccount", { id: a.id }); } }, "Abrir")),
@@ -713,7 +822,7 @@
     if (!resizer) return;
     const pane = document.querySelector("[data-wl-pane]");
     const r = pane && pane.getBoundingClientRect();
-    if (!r || r.width < 1 || openDialog) { resizer.style.display = "none"; return; }
+    if (!r || r.width < 1 || openDialog || askOpen) { resizer.style.display = "none"; return; }
     resizer.style.display = "block";
     resizer.style.left = r.right + "px";
     resizer.style.top = r.top + "px";
@@ -747,7 +856,276 @@
     document.body.appendChild(backdrop);
     openDialog = { backdrop, returnFocus: document.activeElement };
     placeResizer();
-    close.focus();
+    // Uma pergunta do host aberta fica com o foco (está por cima).
+    if (askOpen) askOpen.focusTarget.focus();
+    else close.focus();
+  }
+
+  // ------------------------------------------------ perguntas do host
+  // Quem pergunta é o host, não a página: remover uma conta, conta repetida,
+  // aviso de falha, onde salvar um download. A pergunta chega com um id
+  // gerado pelo host e aparece numa camada própria, acima dos outros modais
+  // (abrir as Configurações não engole uma pergunta sem resposta), uma por
+  // vez. A página só devolve a escolha para esse id; o host confere e age.
+  // Esc e o X valem a escolha segura; clicar fora não fecha.
+  // O teclado é tratado na janela e no documento, na fase de captura, com
+  // listeners registrados na criação do documento (antes de qualquer script
+  // do WhatsApp), enquanto há pergunta aberta: Esc, Enter e Tab valem mesmo
+  // com o foco fora do pop-up (clique no texto ou no fundo), e nenhuma tecla
+  // chega ao WhatsApp por trás (Esc fecharia o visualizador de mídia ou a
+  // conversa embaixo), nem o keyup nem a repetição de uma tecla que foi
+  // apertada com o pop-up aberto. Ctrl+Shift+L (bloquear) passa.
+  // "Não perguntar de novo" só vale para os botões que o host marca como
+  // lembráveis (as formas de salvar): marcada a caixa, "Abrir" fica
+  // desativado, porque abrir é sempre uma escolha de cada vez.
+  const ASK_ID = /^[0-9a-f]{16,64}$/;
+  const DANGER_GUARD_MS = 600;
+  const ASK_ICONS = { save: ICONS.download, saveAs: ICONS.folder, open: ICONS.open };
+  const askQueue = [];
+  let askOpen = null;
+
+  function readAsk(d) {
+    if (typeof d.id !== "string" || !ASK_ID.test(d.id) || typeof d.title !== "string" || typeof d.safe !== "string" || !d.safe || !Array.isArray(d.buttons)) return null;
+    const buttons = d.buttons.filter((b) => b && typeof b.id === "string" && typeof b.label === "string").slice(0, 4)
+      .map((b) => ({ id: b.id, label: b.label, style: b.style === "primary" || b.style === "danger" ? b.style : "", hint: typeof b.hint === "string" ? b.hint : "", remember: b.remember === true }));
+    const file = d.file && typeof d.file.name === "string" ? { name: d.file.name, size: typeof d.file.size === "string" ? d.file.size : "" } : null;
+    return {
+      id: d.id, title: d.title, buttons, safe: d.safe, file,
+      kind: d.kind === "download" || d.kind === "warning" ? d.kind : "info",
+      text: typeof d.text === "string" ? d.text : "",
+      focus: typeof d.focus === "string" ? d.focus : d.safe,
+      check: typeof d.check === "string" ? d.check : "",
+    };
+  }
+
+  function onAsk(raw) {
+    const q = readAsk(raw);
+    if (!q) return;
+    // Repetida (o host reenviou): só confirma de novo.
+    if (askOpen && askOpen.q.id === q.id) return send("askShown", { id: q.id });
+    if (askQueue.some((x) => x.id === q.id)) return;
+    if (askOpen) askQueue.push(q);
+    else showAsk(q);
+  }
+
+  function onAskClose(id) {
+    if (askOpen && askOpen.q.id === id) closeAsk();
+    else {
+      const i = askQueue.findIndex((x) => x.id === id);
+      if (i >= 0) askQueue.splice(i, 1);
+    }
+  }
+
+  function showAsk(q) {
+    const shownAt = performance.now();
+    const check = q.check ? h("input", { type: "checkbox", class: "wl-check" }) : null;
+    const lembra = (choice) => q.buttons.some((b) => b.id === choice && b.remember);
+    const answer = (choice) => {
+      if (!askOpen || askOpen.q !== q) return;
+      send("answer", { id: q.id, choice, remember: !!(check && check.checked) && lembra(choice) });
+      closeAsk();
+    };
+    const stack = q.buttons.some((b) => b.hint);
+    const buttons = q.buttons.map((b) => h("button", {
+      type: "button", class: "wl-btn" + (b.style ? " wl-" + b.style : ""), "data-choice": b.id,
+      onclick: () => {
+        // Clique duplo que cai no botão de perigo assim que o aviso abre não vale.
+        if (b.style === "danger" && performance.now() - shownAt < DANGER_GUARD_MS) return;
+        answer(b.id);
+      },
+    }, stack && ASK_ICONS[b.id] ? icon(ASK_ICONS[b.id]) : null,
+      stack ? h("span", {}, b.label, b.hint ? h("small", {}, b.hint) : null) : b.label));
+    const kindIcon = q.kind === "download" ? ICONS.download : q.kind === "warning" ? ICONS.warn : ICONS.info;
+    const close = h("button", { type: "button", class: "wl-x", "aria-label": q.kind === "download" ? "Cancelar o download" : "Fechar", onclick: () => answer(q.safe) }, icon(ICONS.close));
+    const heading = h("h2", { id: "wl-ask-title" }, q.title);
+    const dialog = h("div", { class: "wl-dialog", role: q.kind === "warning" ? "alertdialog" : "dialog", "aria-modal": "true", "aria-labelledby": "wl-ask-title", "data-wl-ask": q.kind },
+      h("div", { class: "wl-head" }, h("span", { class: "wl-ask-icon" + (q.kind === "warning" ? " wl-warn" : ""), "aria-hidden": "true" }, icon(kindIcon)), heading, close),
+      q.file ? h("div", { class: "wl-file" }, icon(ICONS.file), h("span", { class: "wl-file-name", title: q.file.name }, q.file.name), q.file.size ? h("span", { class: "wl-file-size" }, q.file.size) : null) : null,
+      ...q.text.split(/\n\s*\n/).map((t) => t.trim()).filter(Boolean).map((t) => h("p", { class: "wl-text" }, t)),
+      h("div", { class: stack ? "wl-ask-stack" : "wl-actions" }, ...buttons),
+      check ? h("label", { class: "wl-checkrow" }, check, h("span", {}, q.check)) : null);
+    // Clique no texto, no nome do arquivo ou no fundo não tira o foco do
+    // botão (o Enter continua valendo o que está marcado).
+    const backdrop = h("div", { class: "wl-backdrop wl-ask", onmousedown: (e) => { if (!e.target.closest("button, input, label")) e.preventDefault(); } }, dialog);
+    if (check) {
+      // Marcada a caixa, só os botões lembráveis ficam ativos.
+      const sync = () => buttons.forEach((b) => {
+        const off = check.checked && !lembra(b.dataset.choice);
+        b.disabled = off;
+        b.title = off ? "Abrir vale só desta vez: não fica lembrado." : "";
+      });
+      check.addEventListener("change", sync);
+    }
+    const focusTarget = buttons.find((b) => b.dataset.choice === q.focus) || buttons.find((b) => b.dataset.choice === q.safe) || buttons[0] || close;
+    document.body.appendChild(backdrop);
+    askOpen = { q, backdrop, dialog, check, focusTarget, answer, returnFocus: openDialog ? null : document.activeElement };
+    placeResizer();
+    focusTarget.focus();
+    send("askShown", { id: q.id });
+  }
+
+  // Teclas apertadas com o pop-up aberto: a repetição e o keyup delas
+  // também não passam (quando chegam, o pop-up já pode ter fechado).
+  const askKeysDown = new Set();
+  const askSeen = new WeakSet();
+  const keyOf = (e) => e.code || e.key;
+  function swallow(e) {
+    askSeen.add(e);
+    e.stopImmediatePropagation();
+    e.stopPropagation();
+  }
+  function onAskKey(e) {
+    if (askSeen.has(e)) return;
+    if (!askOpen) {
+      // Repetição de uma tecla segurada desde o pop-up: não passa. Tecla
+      // apertada de novo (keyup perdido) volta a ser do WhatsApp.
+      if (askKeysDown.has(keyOf(e)) && e.repeat) { e.preventDefault(); swallow(e); }
+      else askKeysDown.delete(keyOf(e));
+      return;
+    }
+    // Bloquear agora continua valendo (o host fecha a pergunta).
+    if (e.ctrlKey && e.shiftKey && e.code === "KeyL") return;
+    askKeysDown.add(keyOf(e));
+    const { q, dialog, check, focusTarget, answer } = askOpen;
+    const inside = dialog.contains(document.activeElement);
+    if (e.repeat && (e.key === "Escape" || e.key === "Enter")) e.preventDefault();
+    else if (e.key === "Escape") { e.preventDefault(); answer(q.safe); }
+    else if (e.key === "Enter" && (!inside || document.activeElement === check)) {
+      // Foco fora do pop-up ou na caixa de marcar: vale o botão do foco inicial.
+      e.preventDefault();
+      focusTarget.click();
+    } else if (e.key === "Tab") {
+      // O foco não sai do pop-up.
+      const all = [...dialog.querySelectorAll("button:not([disabled]), input")];
+      const i = inside ? all.indexOf(document.activeElement) : -1;
+      const next = e.shiftKey ? (i <= 0 ? all.length - 1 : i - 1) : (i + 1) % all.length;
+      e.preventDefault();
+      all[next].focus();
+    } else if (!inside && (e.key === " " || e.key === "Spacebar")) e.preventDefault();
+    swallow(e);
+  }
+  function onAskKeyRest(e) {
+    if (askSeen.has(e)) return;
+    const k = keyOf(e);
+    if (!askOpen && !askKeysDown.has(k)) return;
+    if (e.type === "keyup") askKeysDown.delete(k);
+    if (e.ctrlKey && e.shiftKey && e.code === "KeyL") return;
+    swallow(e);
+  }
+  for (const target of [window, document]) {
+    target.addEventListener("keydown", onAskKey, true);
+    target.addEventListener("keypress", onAskKeyRest, true);
+    target.addEventListener("keyup", onAskKeyRest, true);
+  }
+
+  function closeAsk() {
+    if (!askOpen) return;
+    const { backdrop, returnFocus } = askOpen;
+    backdrop.remove();
+    askOpen = null;
+    placeResizer();
+    if (askQueue.length) return showAsk(askQueue.shift());
+    setTimeout(showPendingUpdatePopup, 300);
+    if (openDialog) {
+      const x = openDialog.backdrop.querySelector(".wl-x");
+      if (x) x.focus();
+    } else if (returnFocus && returnFocus.isConnected) returnFocus.focus();
+  }
+
+  // ------------------------------------------------------------ downloads
+  // Um cartão por download no canto inferior direito: "Baixando foto.jpg…
+  // 45%", depois "Salvo em Downloads" com Abrir e Mostrar na pasta. Os botões
+  // mandam ao host só o id do download; o caminho fica com o host.
+  const MAX_DL_CARDS = 4;
+  const dlCards = new Map();
+  let dlBox = null;
+
+  function dropCard(id) {
+    const card = dlCards.get(id);
+    if (!card) return;
+    clearTimeout(card.timer);
+    card.el.remove();
+    dlCards.delete(id);
+  }
+
+  function onDownload(d) {
+    if (typeof d.id !== "string" || !ASK_ID.test(d.id)) return;
+    if (d.state === "canceled") return dropCard(d.id);
+    if (!["progress", "done", "failed"].includes(d.state)) return;
+    let card = dlCards.get(d.id);
+    if (!card) {
+      if (!dlBox || !dlBox.isConnected) {
+        dlBox = h("div", { class: "wl-dl", role: "region", "aria-label": "Downloads" });
+        document.body.appendChild(dlBox);
+      }
+      card = { el: h("div", { class: "wl-dl-card", role: "status", "aria-live": "polite" }), timer: 0, name: "arquivo", state: "" };
+      card.el.addEventListener("mouseenter", () => clearTimeout(card.timer));
+      card.el.addEventListener("mouseleave", () => { if (card.state === "done") card.timer = setTimeout(() => dropCard(d.id), 5000); });
+      dlCards.set(d.id, card);
+      dlBox.appendChild(card.el);
+      while (dlCards.size > MAX_DL_CARDS) dropCard(dlCards.keys().next().value);
+    }
+    if (typeof d.name === "string" && d.name) card.name = d.name;
+    clearTimeout(card.timer);
+    card.state = d.state;
+    const id = d.id;
+    const x = h("button", { type: "button", class: "wl-x", "aria-label": "Dispensar", title: "Dispensar", onclick: () => dropCard(id) }, icon(ICONS.close));
+    const action = (label, wl) => h("button", { type: "button", class: "wl-btn", onclick: () => send(wl, { id }) }, label);
+    card.el.classList.toggle("wl-failed", d.state === "failed");
+    if (d.state === "progress") {
+      const n = Number(d.percent);
+      const pct = d.percent != null && Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : null;
+      card.el.replaceChildren(
+        h("div", { class: "wl-dl-row" }, h("span", { class: "wl-dl-ico", "aria-hidden": "true" }, h("span", { class: "wl-spin" })),
+          h("span", { class: "wl-dl-title", title: card.name }, "Baixando " + card.name + "…"), pct == null ? null : h("span", { class: "wl-dl-pct" }, pct + "%"), x),
+        h("div", { class: "wl-bar" + (pct == null ? " wl-indet" : "") }, h("span", { style: pct == null ? "" : "width:" + pct + "%" })));
+    } else if (d.state === "done") {
+      const folder = typeof d.folder === "string" && d.folder ? d.folder : "Downloads";
+      card.el.replaceChildren(
+        h("div", { class: "wl-dl-row" }, h("span", { class: "wl-dl-ico", "aria-hidden": "true" }, icon(ICONS.check)), h("span", { class: "wl-dl-title", title: card.name }, card.name), x),
+        h("div", { class: "wl-dl-sub" }, "Salvo em " + folder),
+        h("div", { class: "wl-dl-actions" }, d.canOpen ? action("Abrir", "downloadOpen") : null, action("Mostrar na pasta", "downloadShow")));
+      card.timer = setTimeout(() => dropCard(id), 12000);
+    } else {
+      const why = typeof d.message === "string" && d.message ? d.message : "Não foi possível baixar.";
+      card.el.replaceChildren(
+        h("div", { class: "wl-dl-row" }, h("span", { class: "wl-dl-ico", "aria-hidden": "true" }, icon(ICONS.warn)), h("span", { class: "wl-dl-title", title: card.name }, "Falha ao baixar " + card.name), x),
+        h("div", { class: "wl-dl-sub" }, why + (d.canRetry ? "" : " Baixe de novo pela conversa.")),
+        ...(d.canRetry ? [h("div", { class: "wl-dl-actions" }, action("Tentar de novo", "downloadRetry"))] : []));
+    }
+  }
+
+  // Seção "Downloads" das Configurações, redesenhada quando o host muda a
+  // pasta (seletor do Windows) ou outra conta muda o "perguntar".
+  let dlSettingsEl = null;
+  function downloadsSettings() {
+    const d = state.downloads;
+    const what = d.ask ? "A cada download: salvar na pasta padrão, escolher onde ou abrir."
+      : d.action === "saveAs" ? "Desligado: abre sempre a caixa Salvar como."
+      : "Desligado: salva direto na pasta padrão.";
+    dlSettingsEl = h("div", { "data-wl-downloads": "" },
+      switchRow("Perguntar onde salvar cada arquivo", what, d.ask, (v) => {
+        d.ask = v;
+        // Desligado aqui, salva direto ("Salvar como" sempre só pelo pop-up).
+        if (!v) d.action = "save";
+        save();
+        refreshDownloadsSettings();
+      }),
+      h("div", { class: "wl-row" },
+        h("span", { class: "wl-label" }, "Pasta padrão", h("small", { class: "wl-path" }, d.custom ? d.folderPath || d.folderName : "Downloads do Windows")),
+        h("button", { type: "button", class: "wl-btn", onclick: () => send("downloadsPickFolder") }, "Alterar…"),
+        d.custom ? h("button", { type: "button", class: "wl-btn", onclick: () => send("downloadsResetFolder") }, "Restaurar") : null));
+    return dlSettingsEl;
+  }
+  function refreshDownloadsSettings() {
+    if (!dlSettingsEl || !dlSettingsEl.isConnected) return;
+    const old = dlSettingsEl;
+    const focused = old.contains(document.activeElement) ? [...old.querySelectorAll("input, button")].indexOf(document.activeElement) : -1;
+    old.replaceWith(downloadsSettings());
+    if (focused >= 0) {
+      const again = dlSettingsEl.querySelectorAll("input, button")[focused];
+      if (again) again.focus();
+    }
   }
 
   function switchRow(label, hint, checked, onChange) {
@@ -840,6 +1218,10 @@
             a.offline ? "desconectada (QR code)" : "", a.unread && !a.same ? unreadText(a.unread) : ""].filter(Boolean).join(" · ") || null)),
         a.id === accounts.self ? null : h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); send("switchAccount", { id: a.id }); } }, "Abrir"),
         a.id === "main" ? null : h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); send("removeAccount", { id: a.id }); } }, "Remover"))),
+      ...accounts.trash.map((r) => h("div", { class: "wl-row", "data-wl-trash": r.id },
+        h("span", { class: "wl-label" }, "Conta removida" + (r.removedAt ? " em " + shortDate(r.removedAt) : ""),
+          h("small", {}, r.until ? "A sessão fica guardada até " + shortDate(r.until) + "." : "A sessão ainda está guardada.")),
+        h("button", { type: "button", class: "wl-btn", onclick: (e) => { e.currentTarget.disabled = true; send("restoreAccount", { id: r.id }); } }, "Restaurar"))),
       h("div", { class: "wl-row" },
         h("span", { class: "wl-label" }, "Adicionar conta", h("small", {}, "Mais um WhatsApp, com sessão separada. Também no botão + da barra de ícones.")),
         h("button", { type: "button", class: "wl-btn", onclick: () => { closeDialog(); send("addAccount"); } }, "Adicionar")),
@@ -853,6 +1235,8 @@
       h("div", { class: "wl-section" }, "Sons"),
       switchRow("Silenciar sons de mensagens", "Recebidas e enviadas. Áudios e chamadas continuam normais.", sound.muteMessages, (v) => { sound.muteMessages = v; save(); }),
       switchRow("Silenciar toque de chamada", "A chamada ainda aparece e o áudio dela não muda.", sound.muteRingtone, (v) => { sound.muteRingtone = v; save(); }),
+      h("div", { class: "wl-section" }, "Downloads"),
+      downloadsSettings(),
       h("div", { class: "wl-section" }, "Segurança"),
       h("div", { class: "wl-row" },
         h("span", { class: "wl-label" }, "Senha e bloqueio", h("small", {}, "Bloquear ao abrir ou após um tempo parado. Bloquear agora: ", h("span", { class: "wl-kbd" }, "Ctrl+Shift+L"))),
@@ -874,7 +1258,7 @@
   const PAGE_DIALOG_SEL = '[role="dialog"], [role="alertdialog"], [aria-modal="true"]';
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || e.repeat || e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return;
-    if (!backShown() || openDialog || document.querySelector(PAGE_DIALOG_SEL)) return;
+    if (!backShown() || openDialog || askOpen || document.querySelector(PAGE_DIALOG_SEL)) return;
     const el = document.activeElement;
     const typing = el && (el.isContentEditable || el.tagName === "TEXTAREA" || el.tagName === "SELECT"
       || (el.tagName === "INPUT" && !["checkbox", "radio", "button", "submit", "reset"].includes(el.type)));
@@ -1157,7 +1541,10 @@
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     try { navigator.clipboard.writeText(data); } catch (_) {}
-    toast("Tema exportado (arquivo baixado e copiado).");
+    // O arquivo segue o caminho de qualquer download (pop-up "Onde salvar?",
+    // ou a caixa Salvar como, se for a escolha lembrada).
+    const d = state.downloads;
+    toast(d.ask || d.action === "saveAs" ? "Tema copiado. Escolha onde salvar o arquivo." : "Tema copiado e salvo em arquivo.");
   }
 
   function importTheme(done) {
@@ -1200,6 +1587,11 @@
         else if (d.state === "busy") { clearTimeout(syncTimer); toast("Termine a chamada antes de sincronizar."); }
         return;
       }
+      if (d.wl === "accountRemoved") return onAccountRemoved(d);
+      if (d.wl === "accountRestored") return onAccountRestored(d);
+      if (d.wl === "ask") return onAsk(d);
+      if (d.wl === "askClose") return onAskClose(d.id);
+      if (d.wl === "download") return onDownload(d);
       if (d.wl === "update") onUpdate(d);
     });
   }
@@ -1241,7 +1633,7 @@
       upd.checkFailed = false;
       upd.notes = typeof d.notes === "string" ? d.notes : "";
       if (d.popup) {
-        if (openDialog) updatePopupLater = true;
+        if (openDialog || askOpen) updatePopupLater = true;
         else openUpdateDialog();
       }
     } else if (d.state === "waitingCall" || d.state === "installing") {
@@ -1281,7 +1673,7 @@
   }
 
   function showPendingUpdatePopup() {
-    if (updatePopupLater && !openDialog && upd.state === "available") {
+    if (updatePopupLater && !openDialog && !askOpen && upd.state === "available") {
       updatePopupLater = false;
       openUpdateDialog();
     }
