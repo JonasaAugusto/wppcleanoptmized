@@ -770,7 +770,9 @@
 
   /** Marca o painel da lista: o ancestral de #side que é irmão da barra de ícones. */
   function markPane() {
-    const side = document.getElementById("side");
+    // O painel de Ligações abre sobre a lista e também tem um id="side", que vem
+    // antes no documento: marcá-lo encolhia a camada e soltava a lista de trás.
+    const side = [...document.querySelectorAll('[id="side"]')].find((el) => !el.closest('[data-testid="drawer-left"]'));
     const rail = document.querySelector('header[data-testid="chatlist-header"]');
     if (!side || !rail || !rail.parentElement) return;
     let pane = side;
