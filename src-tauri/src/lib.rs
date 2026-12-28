@@ -514,5 +514,8 @@ mod tests {
         assert!(UI_SCRIPT.contains("for (const target of [window, document]) {"));
         assert!(UI_SCRIPT.contains("target.addEventListener(\"keydown\", onAskKey, true);"));
         assert!(UI_SCRIPT.contains("e.stopImmediatePropagation();"));
+        // 1.3.4: a lista de conversas nunca é o id="side" do painel de Ligações.
+        assert!(UI_SCRIPT.contains("!el.closest('[data-testid=\"drawer-left\"]')"));
+        assert!(!UI_SCRIPT.contains("getElementById(\"side\")"));
     }
 }
