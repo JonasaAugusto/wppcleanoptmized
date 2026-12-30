@@ -1931,6 +1931,46 @@
     else checkUpdate();
   }
 
+  // Menus de contexto (botão direito e ⋮) às vezes nascem mais altos que a
+  // janela e ficam cortados. Aqui eles ganham altura máxima com rolagem e, se
+  // ainda transbordarem embaixo, sobem para caber. A conta se refaz a cada
+  // quadro e se estabiliza sozinha, sem tremer.
+  const FIT_MARGIN = 8;
+  function fitMenus() {
+    const vh = window.innerHeight;
+    const cap = vh - FIT_MARGIN * 2;
+    for (const menu of document.querySelectorAll('[role="application"] ul, ul[role="menu"], [role="menu"]')) {
+      if (menu.closest('[data-wl-rail], .wl-backdrop, [data-wl-pane]')) continue;
+      if (menu.querySelectorAll('li, [role="menuitem"]').length < 2) continue;  // não é menu
+      if (menu.style.maxHeight !== cap + "px") {
+        menu.style.maxHeight = cap + "px";
+        menu.style.overflowY = "auto";
+        menu.style.overscrollBehavior = "contain";
+      }
+      if (menu.getBoundingClientRect().height < 1) continue;
+      // Sobe o menu se ainda corta embaixo. Empurra o container posicionado por
+      // transform, que funciona tanto quando o WhatsApp usa top/left quanto
+      // quando usa transform. O empurrão é incremental e converge num quadro.
+      let host = menu.parentElement;
+      while (host && host !== document.body) {
+        const pos = getComputedStyle(host).position;
+        if (pos === "absolute" || pos === "fixed") break;
+        host = host.parentElement;
+      }
+      if (!host || host === document.body) host = menu;
+      const r = host.getBoundingClientRect();
+      let shift = 0;
+      if (r.bottom > vh - FIT_MARGIN) shift = vh - FIT_MARGIN - r.bottom;  // negativo: sobe
+      if (r.top + shift < FIT_MARGIN) shift = FIT_MARGIN - r.top;  // sem passar do topo
+      if (Math.abs(shift) >= 1) {
+        if (host.dataset.wlFitBase === undefined) host.dataset.wlFitBase = host.style.transform || "";
+        const total = (parseFloat(host.dataset.wlFitY || "0") + shift).toFixed(1);
+        host.dataset.wlFitY = total;
+        host.style.transform = (host.dataset.wlFitBase + ` translateY(${total}px)`).trim();
+      }
+    }
+  }
+
   // Um observador só, agrupado por quadro: repõe os botões e a marca do painel
   // quando o WhatsApp redesenha essas partes.
   let scheduled = false;
@@ -1941,6 +1981,7 @@
     ensureBack();
     injectSyncItem();
     ensureSettingsItem();
+    fitMenus();
     markPane();
     syncRail();
     ensureResizer();
